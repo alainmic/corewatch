@@ -32,6 +32,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.ComposeView
@@ -73,6 +74,14 @@ internal class OverlayLifecycleOwner : LifecycleOwner, SavedStateRegistryOwner {
     }
 }
 
+private data class ActivityWindowState(
+    val themeMode: ThemeMode,
+    val keepScreenOn: Boolean,
+    val isMiniHud: Boolean,
+    val miniHudAlpha: Float,
+    val activeTab: CorewatchTab,
+)
+
 class MainActivity : ComponentActivity() {
     private val vm: CorewatchViewModel by viewModels()
     private var pipOverlayView: ComposeView? = null
@@ -89,14 +98,25 @@ class MainActivity : ComponentActivity() {
         window.setBackgroundDrawable(android.graphics.Color.TRANSPARENT.toDrawable())
 
         setContent {
-            val state by vm.state.collectAsState()
+            val (windowFlow, initialWindowState) = remember(vm) {
+                vm.sliceFlow { s ->
+                    ActivityWindowState(
+                        themeMode = s.themeMode,
+                        keepScreenOn = s.snapshot.caffeineEvaluation.isActive,
+                        isMiniHud = s.isMiniHud,
+                        miniHudAlpha = s.miniHudAlpha,
+                        activeTab = s.activeTab,
+                    )
+                }
+            }
+            val windowState by windowFlow.collectAsState(initial = initialWindowState)
             val systemDark = isSystemInDarkTheme()
-            val dark = when (state.themeMode) {
+            val dark = when (windowState.themeMode) {
                 ThemeMode.System -> systemDark
                 ThemeMode.Light -> false
                 ThemeMode.Dark -> true
             }
-            val keepScreenOn = state.snapshot.caffeineEvaluation.isActive
+            val keepScreenOn = windowState.keepScreenOn
             LaunchedEffect(dark, keepScreenOn) {
                 if (keepScreenOn) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -121,14 +141,14 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
-            LaunchedEffect(state.isMiniHud, state.miniHudAlpha) {
+            LaunchedEffect(windowState.isMiniHud, windowState.miniHudAlpha) {
                 window.attributes = window.attributes.apply {
-                    alpha = if (state.isMiniHud) state.miniHudAlpha else 1.0f
+                    alpha = if (windowState.isMiniHud) windowState.miniHudAlpha else 1.0f
                 }
-                updatePipOverlayAlpha(state.miniHudAlpha)
+                updatePipOverlayAlpha(windowState.miniHudAlpha)
             }
-            LaunchedEffect(state.activeTab) {
-                when (state.activeTab) {
+            LaunchedEffect(windowState.activeTab) {
+                when (windowState.activeTab) {
                     CorewatchTab.Network -> {
                         if (Build.VERSION.SDK_INT >= 33) {
                             runCatching {

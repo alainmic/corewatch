@@ -1778,6 +1778,66 @@ class CorewatchDataUnitTest {
         assertEquals(40, gpuSnap.longGpuJank5m)
         assertEquals(3, gpuSnap.longCpuJank5m)
         assertEquals(1, gpuSnap.activeAppCount5m)
+
+        // Case D: HWUI CPU 4950ms overflow sentinel bucket (idle buffer re-import / suspend-resume artifact)
+        // must NOT inflate droppedFrames5m by ~300-600 synthetic missed VSyncs per frame.
+        tracker.reset()
+        val launcherKey = GraphicsStatsKey(1010186, "com.example.launcher", 1L, 1_793_720_400_000L)
+        tracker.recordGraphicsStatsSample(
+            nowElapsedMs = 30_000L,
+            records = listOf(
+                PackageGraphicsStatsRecord(
+                    key = launcherKey,
+                    statsEndNs = 1_793_720_410_000L,
+                    totalFrames = 100L,
+                    jankyFrames = 0L,
+                    cpuHistogramMsCounts = mapOf(5 to 100L),
+                ),
+            ),
+            effectiveHz = 60f,
+        )
+        // 18 smooth 5ms frames + 1 real 22ms jank frame + 1 unflagged 4950ms sentinel -> 1 dropped slot (not ~300)
+        tracker.recordGraphicsStatsSample(
+            nowElapsedMs = 32_000L,
+            records = listOf(
+                PackageGraphicsStatsRecord(
+                    key = launcherKey,
+                    statsEndNs = 1_793_720_412_000L,
+                    totalFrames = 120L,
+                    jankyFrames = 1L,
+                    slowUiThread = 1L,
+                    frameDeadlineMissed = 1L,
+                    cpuHistogramMsCounts = mapOf(5 to 118L, 22 to 1L, 4950 to 1L),
+                ),
+            ),
+            effectiveHz = 60f,
+        )
+        val sentinelWithRealJank = tracker.snapshotFrames(nowElapsedMs = 32_000L, defaultHz = 60, hasDumpPermission = true)
+        assertEquals(20, sentinelWithRealJank.evaluatedFrames5m)
+        assertEquals(1, sentinelWithRealJank.jankyFrames5m)
+        assertEquals(1, sentinelWithRealJank.droppedFrames5m)
+
+        // Even if HWUI marks the 4950ms sentinel frame itself as janky (9 smooth 5ms + 1 janky 4950ms),
+        // remJanky cleanly assigns 1 dropped slot instead of 296..593 synthetic slots.
+        tracker.recordGraphicsStatsSample(
+            nowElapsedMs = 34_000L,
+            records = listOf(
+                PackageGraphicsStatsRecord(
+                    key = launcherKey,
+                    statsEndNs = 1_793_720_414_000L,
+                    totalFrames = 130L,
+                    jankyFrames = 2L,
+                    slowUiThread = 2L,
+                    frameDeadlineMissed = 2L,
+                    cpuHistogramMsCounts = mapOf(5 to 127L, 22 to 1L, 4950 to 2L),
+                ),
+            ),
+            effectiveHz = 60f,
+        )
+        val sentinelMarkedJanky = tracker.snapshotFrames(nowElapsedMs = 34_000L, defaultHz = 60, hasDumpPermission = true)
+        assertEquals(30, sentinelMarkedJanky.evaluatedFrames5m)
+        assertEquals(2, sentinelMarkedJanky.jankyFrames5m)
+        assertEquals(2, sentinelMarkedJanky.droppedFrames5m)
     }
 
     @Test

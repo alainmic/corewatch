@@ -700,6 +700,11 @@ class VrrAndFrameWindowTracker(
     ): Pair<Long, Long> {
         val cpuDeltasDesc = ArrayList<Pair<Int, Long>>()
         for ((ms, curCount) in cur.cpuHistogramMsCounts) {
+            // Android HWUI places uninitialized, idle-reimport, and suspend/resume timestamp
+            // artifacts into the final CPU overflow bucket (4950ms, >= 4.95s). Exclude it from
+            // multi-VSync slot synthesis so a single idle sentinel never injects ~300-600
+            // synthetic dropped slots (any genuinely janky frame still receives 1 slot via remJanky).
+            if (ms >= HWUI_CPU_OVERFLOW_SENTINEL_MS) continue
             val prevCount = prev.cpuHistogramMsCounts[ms] ?: 0L
             val diff = curCount - prevCount
             if (diff > 0L && ms > 0) {
@@ -918,6 +923,7 @@ class VrrAndFrameWindowTracker(
     companion object {
         private const val MAX_NEW_STREAM_INITIAL_FRAMES = 2_400L
         private const val SEVERE_FREEZE_HISTOGRAM_MS = 85
+        private const val HWUI_CPU_OVERFLOW_SENTINEL_MS = 4_950
 
         fun snapToSupportedStep(rawHz: Float, supportedStepsHz: List<Float>): Int {
             val clean = if (rawHz.isFinite() && rawHz > 0f) rawHz else 60f

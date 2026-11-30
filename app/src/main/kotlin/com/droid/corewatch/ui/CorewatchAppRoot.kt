@@ -124,6 +124,7 @@ import com.droid.corewatch.data.CoreCluster
 import com.droid.corewatch.data.DiagnosticReportBuilder
 import com.droid.corewatch.data.DisplaySpec
 import com.droid.corewatch.data.EthernetTelemetrySnapshot
+import com.droid.corewatch.data.FrameJankSnapshot
 import com.droid.corewatch.data.SurroundingWifiAp
 import com.droid.corewatch.data.ThermalLevel
 import com.droid.corewatch.data.TypeCPortStatus
@@ -139,6 +140,7 @@ import com.droid.corewatch.data.WifiRadioCapabilities
 import com.droid.corewatch.data.WifiScanTelemetrySnapshot
 import com.droid.corewatch.data.WifiTelemetrySnapshot
 import com.droid.corewatch.ui.theme.CorewatchMonoTypography
+import com.droid.corewatch.ui.theme.ThemeMode
 import java.util.Locale
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
@@ -216,6 +218,58 @@ private fun rememberCaptionMetrics(): CaptionMetrics {
     )
 }
 
+private data class AppShellState(
+    val isMiniHud: Boolean,
+    val miniHudAlpha: Float,
+    val activeTab: CorewatchTab,
+    val statusBanner: String?,
+    val showShortcutsDialog: Boolean,
+)
+
+private data class TitleBarChromeState(
+    val activeTab: CorewatchTab,
+    val displayCount: Int,
+    val caffeineActive: Boolean,
+    val samplingInterval: SamplingInterval,
+    val isPaused: Boolean,
+    val themeMode: ThemeMode,
+)
+
+private data class ThermalPillState(
+    val celsius: Float,
+    val useFahrenheit: Boolean,
+    val thermalLevel: ThermalLevel,
+)
+
+private data class WattagePillState(
+    val levelPercent: Int,
+    val watts: Float,
+    val isCharging: Boolean,
+)
+
+private data class CpuBadgeState(
+    val avgCpuPct: Int,
+    val maxCpuFreqMhz: Int,
+)
+
+@Composable
+private fun <T> CorewatchViewModel.collectSliceAsState(
+    key: Any,
+    selector: (CorewatchUiState) -> T,
+): androidx.compose.runtime.State<T> {
+    val (flow, initial) = remember(this, key) { sliceFlow(selector) }
+    return flow.collectAsState(initial = initial)
+}
+
+@Composable
+private fun <K> CorewatchViewModel.collectStateFilteredBy(
+    key: Any,
+    keySelector: (CorewatchUiState) -> K,
+): androidx.compose.runtime.State<CorewatchUiState> {
+    val (flow, initial) = remember(this, key) { stateFilteredBy(keySelector) }
+    return flow.collectAsState(initial = initial)
+}
+
 @Composable
 fun CorewatchAppRoot(
     vm: CorewatchViewModel,
@@ -226,18 +280,26 @@ fun CorewatchAppRoot(
     onOpenLocationSettings: (() -> Unit)? = null,
     onResizeWindowForMode: (Boolean) -> Unit = {},
 ) {
-    val state by vm.state.collectAsState()
+    val shell by vm.collectSliceAsState("app_shell") { s ->
+        AppShellState(
+            isMiniHud = s.isMiniHud,
+            miniHudAlpha = s.miniHudAlpha,
+            activeTab = s.activeTab,
+            statusBanner = s.statusBanner,
+            showShortcutsDialog = s.showShortcutsDialog,
+        )
+    }
     val focusRequester = remember { FocusRequester() }
     var textInputFocused by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
-    LaunchedEffect(state.isMiniHud) {
-        onResizeWindowForMode(state.isMiniHud)
+    LaunchedEffect(shell.isMiniHud) {
+        onResizeWindowForMode(shell.isMiniHud)
     }
-    LaunchedEffect(state.statusBanner) {
-        if (state.statusBanner != null) {
+    LaunchedEffect(shell.statusBanner) {
+        if (shell.statusBanner != null) {
             delay(3_500L)
             vm.dismissBanner()
         }
@@ -245,7 +307,7 @@ fun CorewatchAppRoot(
 
     val cs = MaterialTheme.colorScheme
     val cap = rememberCaptionMetrics()
-    val bgAlpha = if (state.isMiniHud) state.miniHudAlpha else 1.0f
+    val bgAlpha = if (shell.isMiniHud) shell.miniHudAlpha else 1.0f
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -310,7 +372,7 @@ fun CorewatchAppRoot(
                         vm.resetSessionHistory(); true
                     }
                     !ev.isCtrlPressed && ev.key == Key.F1 -> {
-                        vm.setShortcutsDialogVisible(!state.showShortcutsDialog); true
+                        vm.setShortcutsDialogVisible(!vm.state.value.showShortcutsDialog); true
                     }
                     else -> false
                 }
@@ -321,9 +383,8 @@ fun CorewatchAppRoot(
             LaunchedEffect(isNarrowWindow) {
                 vm.onWindowNarrowChanged(isNarrowWindow)
             }
-            if (state.isMiniHud) {
-                MiniHudView(
-                    state = state,
+            if (shell.isMiniHud) {
+                MiniHudViewHost(
                     vm = vm,
                     cap = cap,
                     showTitleInCaption = cap.start == 0.dp || maxWidth >= 420.dp,
@@ -332,26 +393,21 @@ fun CorewatchAppRoot(
                 )
             } else {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    CorewatchTitleBar(state = state, vm = vm, cap = cap)
+                    CorewatchTitleBarHost(vm = vm, cap = cap)
                     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                        when (state.activeTab) {
-                            CorewatchTab.OverviewThermals -> OverviewThermalsTab(state = state, vm = vm)
-                            CorewatchTab.BatteryPower -> BatteryPowerTab(state = state, vm = vm)
-                            CorewatchTab.MemoryStorage -> MemoryStorageTab(state = state)
-                            CorewatchTab.Displays -> DisplaysTab(state = state, vm = vm)
-                            CorewatchTab.Network -> NetworkTab(
-                                state = state,
+                        when (shell.activeTab) {
+                            CorewatchTab.OverviewThermals -> OverviewThermalsTabHost(vm = vm)
+                            CorewatchTab.BatteryPower -> BatteryPowerTabHost(vm = vm)
+                            CorewatchTab.MemoryStorage -> MemoryStorageTabHost(vm = vm)
+                            CorewatchTab.Displays -> DisplaysTab(vm = vm)
+                            CorewatchTab.Network -> NetworkTabHost(
                                 vm = vm,
                                 onRequestWifiScanPermission = onRequestWifiScanPermission,
                                 onRequestNearbyWifiPermission = onRequestNearbyWifiPermission,
                                 onOpenLocationSettings = onOpenLocationSettings,
                             )
-                            CorewatchTab.Bluetooth -> BluetoothTab(
-                                state = state,
-                                vm = vm,
-                            )
-                            CorewatchTab.UsbPeripherals -> UsbPeripheralsTab(
-                                state = state,
+                            CorewatchTab.Bluetooth -> BluetoothTabHost(vm = vm)
+                            CorewatchTab.UsbPeripherals -> UsbPeripheralsTabHost(
                                 vm = vm,
                                 onSearchFocusChanged = { textInputFocused = it },
                             )
@@ -359,7 +415,7 @@ fun CorewatchAppRoot(
                     }
                 }
             }
-            state.statusBanner?.let { banner ->
+            shell.statusBanner?.let { banner ->
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -371,16 +427,259 @@ fun CorewatchAppRoot(
         }
     }
 
-    if (state.showShortcutsDialog) {
+    if (shell.showShortcutsDialog) {
         ShortcutsDialog(onDismiss = { vm.setShortcutsDialogVisible(false) })
     }
 }
 
 @Composable
-internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, cap: CaptionMetrics) {
+private fun MiniHudViewHost(
+    vm: CorewatchViewModel,
+    cap: CaptionMetrics,
+    showTitleInCaption: Boolean,
+    canDrawOverlays: Boolean,
+    onRequestOverlayPermission: (() -> Unit)?,
+) {
+    val state by vm.state.collectAsState()
+    MiniHudView(
+        state = state,
+        vm = vm,
+        cap = cap,
+        showTitleInCaption = showTitleInCaption,
+        canDrawOverlays = canDrawOverlays,
+        onRequestOverlayPermission = onRequestOverlayPermission,
+    )
+}
+
+@Composable
+private fun OverviewThermalsTabHost(vm: CorewatchViewModel) {
+    val state by vm.state.collectAsState()
+    OverviewThermalsTab(state = state, vm = vm)
+}
+
+@Composable
+private fun BatteryPowerTabHost(vm: CorewatchViewModel) {
+    val state by vm.collectStateFilteredBy("tab_battery") { s ->
+        listOf(
+            s.useFahrenheit,
+            s.caffeineConfig,
+            s.snapshot.battery,
+            s.snapshot.caffeineEvaluation,
+            s.snapshot.externalDisplayCount,
+            s.history.batteryWattsSamples,
+            s.history.batteryPeakWatts,
+            s.history.batteryAvgWatts,
+        )
+    }
+    BatteryPowerTab(state = state, vm = vm)
+}
+
+@Composable
+private fun MemoryStorageTabHost(vm: CorewatchViewModel) {
+    val state by vm.collectStateFilteredBy("tab_memory") { s ->
+        listOf(
+            s.snapshot.memory,
+            s.snapshot.storage,
+            s.snapshot.lmkd,
+            s.history.memoryUsedPctSamples,
+        )
+    }
+    MemoryStorageTab(state = state)
+}
+
+@Composable
+private fun NetworkTabHost(
+    vm: CorewatchViewModel,
+    onRequestWifiScanPermission: (() -> Unit)?,
+    onRequestNearbyWifiPermission: (() -> Unit)?,
+    onOpenLocationSettings: (() -> Unit)?,
+) {
+    val state by vm.collectStateFilteredBy("tab_network") { s ->
+        listOf(
+            s.wifiApBandFilter,
+            s.wifiApSortOrder,
+            s.maskApBssids,
+            s.snapshot.network,
+            s.snapshot.wifi,
+            s.snapshot.ethernet,
+            s.snapshot.activeDefaultRouteSummary,
+            s.history.networkMbpsSamples,
+            s.history.wifiMbpsSamples,
+            s.history.ethernetMbpsSamples,
+            s.history.wifiSignalSamples,
+        )
+    }
+    NetworkTab(
+        state = state,
+        vm = vm,
+        onRequestWifiScanPermission = onRequestWifiScanPermission,
+        onRequestNearbyWifiPermission = onRequestNearbyWifiPermission,
+        onOpenLocationSettings = onOpenLocationSettings,
+    )
+}
+
+@Composable
+private fun BluetoothTabHost(vm: CorewatchViewModel) {
+    val state by vm.collectStateFilteredBy("tab_bluetooth") { it.snapshot.bluetooth }
+    BluetoothTab(state = state, vm = vm)
+}
+
+@Composable
+private fun UsbPeripheralsTabHost(
+    vm: CorewatchViewModel,
+    onSearchFocusChanged: (Boolean) -> Unit,
+) {
+    val state by vm.collectStateFilteredBy("tab_usb") { s ->
+        listOf(
+            s.selectedUsbNodeId,
+            s.usbSearchQuery,
+            s.usbCategoryFilter,
+            s.showInternalUsbDevices,
+            s.collapsedUsbNodeIds,
+            s.snapshot.usbPeripherals,
+        )
+    }
+    UsbPeripheralsTab(
+        state = state,
+        vm = vm,
+        onSearchFocusChanged = onSearchFocusChanged,
+    )
+}
+
+@Composable
+private fun LiveThermalPill(vm: CorewatchViewModel) {
+    val pill by vm.collectSliceAsState("pill_thermal") { s ->
+        ThermalPillState(
+            celsius = s.snapshot.primaryCpuTempCelsius,
+            useFahrenheit = s.useFahrenheit,
+            thermalLevel = s.snapshot.thermalLevel,
+        )
+    }
+    ThermalPill(
+        celsius = pill.celsius,
+        useFahrenheit = pill.useFahrenheit,
+        thermalLevel = pill.thermalLevel,
+        onToggleUnit = vm::toggleTemperatureUnit,
+    )
+}
+
+@Composable
+private fun LiveWattagePill(vm: CorewatchViewModel) {
+    val pill by vm.collectSliceAsState("pill_wattage") { s ->
+        WattagePillState(
+            levelPercent = s.snapshot.battery.levelPercent,
+            watts = s.snapshot.battery.watts,
+            isCharging = s.snapshot.battery.isCharging,
+        )
+    }
+    WattagePill(
+        levelPercent = pill.levelPercent,
+        watts = pill.watts,
+        isCharging = pill.isCharging,
+    )
+}
+
+@Composable
+private fun LiveCpuBadge(vm: CorewatchViewModel) {
+    val badge by vm.collectSliceAsState("pill_cpu") { s ->
+        CpuBadgeState(
+            avgCpuPct = (s.snapshot.avgCpuUtilizationFraction * 100f).roundToInt(),
+            maxCpuFreqMhz = s.snapshot.maxCpuFreqMhz,
+        )
+    }
+    CpuBadge(avgCpuPct = badge.avgCpuPct, maxCpuFreqMhz = badge.maxCpuFreqMhz)
+}
+
+@Composable
+private fun CpuBadge(avgCpuPct: Int, maxCpuFreqMhz: Int) {
     val cs = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = cs.surfaceContainerHigh,
+    ) {
+        Text(
+            text = String.format(Locale.US, "CPU %d%% · %d MHz", avgCpuPct, maxCpuFreqMhz),
+            style = CorewatchMonoTypography.hudSmall,
+            color = cs.primary,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
+private fun CorewatchTitleBarHost(vm: CorewatchViewModel, cap: CaptionMetrics) {
+    val chrome by vm.collectSliceAsState("title_bar_chrome") { s ->
+        TitleBarChromeState(
+            activeTab = s.activeTab,
+            displayCount = s.snapshot.displays.size,
+            caffeineActive = s.snapshot.caffeineEvaluation.isActive,
+            samplingInterval = s.samplingInterval,
+            isPaused = s.isPaused,
+            themeMode = s.themeMode,
+        )
+    }
+    CorewatchTitleBarContent(
+        chrome = chrome,
+        vm = vm,
+        cap = cap,
+        thermalPill = { LiveThermalPill(vm) },
+        wattagePill = { LiveWattagePill(vm) },
+        cpuBadge = { LiveCpuBadge(vm) },
+    )
+}
+
+@Composable
+internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, cap: CaptionMetrics) {
     val snap = state.snapshot
-    val caffeineActive = snap.caffeineEvaluation.isActive
+    val chrome = TitleBarChromeState(
+        activeTab = state.activeTab,
+        displayCount = snap.displays.size,
+        caffeineActive = snap.caffeineEvaluation.isActive,
+        samplingInterval = state.samplingInterval,
+        isPaused = state.isPaused,
+        themeMode = state.themeMode,
+    )
+    CorewatchTitleBarContent(
+        chrome = chrome,
+        vm = vm,
+        cap = cap,
+        thermalPill = {
+            ThermalPill(
+                celsius = snap.primaryCpuTempCelsius,
+                useFahrenheit = state.useFahrenheit,
+                thermalLevel = snap.thermalLevel,
+                onToggleUnit = vm::toggleTemperatureUnit,
+            )
+        },
+        wattagePill = {
+            WattagePill(
+                levelPercent = snap.battery.levelPercent,
+                watts = snap.battery.watts,
+                isCharging = snap.battery.isCharging,
+            )
+        },
+        cpuBadge = {
+            CpuBadge(
+                avgCpuPct = (snap.avgCpuUtilizationFraction * 100f).roundToInt(),
+                maxCpuFreqMhz = snap.maxCpuFreqMhz,
+            )
+        },
+    )
+}
+
+@Composable
+private fun CorewatchTitleBarContent(
+    chrome: TitleBarChromeState,
+    vm: CorewatchViewModel,
+    cap: CaptionMetrics,
+    thermalPill: @Composable () -> Unit,
+    wattagePill: @Composable () -> Unit,
+    cpuBadge: @Composable () -> Unit,
+) {
+    val cs = MaterialTheme.colorScheme
+    val caffeineActive = chrome.caffeineActive
     val density = LocalDensity.current
     val hasDesktopCaption = cap.start > 0.dp || cap.end > 0.dp
     val statusTopDp = if (!hasDesktopCaption) {
@@ -444,38 +743,12 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
                     }
 
                     if (splitTwoRowHeader) {
-                        ThermalPill(
-                            celsius = snap.primaryCpuTempCelsius,
-                            useFahrenheit = state.useFahrenheit,
-                            thermalLevel = snap.thermalLevel,
-                            onToggleUnit = vm::toggleTemperatureUnit,
-                        )
+                        thermalPill()
                         if (usableCaptionWidth >= 220.dp) {
-                            WattagePill(
-                                levelPercent = snap.battery.levelPercent,
-                                watts = snap.battery.watts,
-                                isCharging = snap.battery.isCharging,
-                            )
+                            wattagePill()
                         }
                         if (usableCaptionWidth >= 340.dp) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = cs.surfaceContainerHigh,
-                            ) {
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "CPU %d%% · %d MHz",
-                                        (snap.avgCpuUtilizationFraction * 100f).roundToInt(),
-                                        snap.maxCpuFreqMhz,
-                                    ),
-                                    style = CorewatchMonoTypography.hudSmall,
-                                    color = cs.primary,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
-                                )
-                            }
+                            cpuBadge()
                         }
                     } else {
                         Row(
@@ -484,8 +757,8 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
                             horizontalArrangement = Arrangement.spacedBy(if (useFullTabTitles) 4.dp else 2.dp),
                         ) {
                             CorewatchTabStrip(
-                                activeTab = state.activeTab,
-                                displayCount = snap.displays.size,
+                                activeTab = chrome.activeTab,
+                                displayCount = chrome.displayCount,
                                 useFullTabTitles = useFullTabTitles,
                                 useUltraCompactTabTitles = useUltraCompactTabTitles,
                                 onSelectTab = vm::selectTab,
@@ -501,22 +774,13 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
                         horizontalArrangement = Arrangement.spacedBy(if (usableCaptionWidth >= 560.dp) 4.dp else 2.dp),
                     ) {
                         if (showThermalPill) {
-                            ThermalPill(
-                                celsius = snap.primaryCpuTempCelsius,
-                                useFahrenheit = state.useFahrenheit,
-                                thermalLevel = snap.thermalLevel,
-                                onToggleUnit = vm::toggleTemperatureUnit,
-                            )
+                            thermalPill()
                         }
                         if (showWattagePill) {
-                            WattagePill(
-                                levelPercent = snap.battery.levelPercent,
-                                watts = snap.battery.watts,
-                                isCharging = snap.battery.isCharging,
-                            )
+                            wattagePill()
                         }
                         CorewatchActionToolbarButtons(
-                            state = state,
+                            chrome = chrome,
                             vm = vm,
                             caffeineActive = caffeineActive,
                             showCaffeineLabel = showCaffeineLabel,
@@ -544,8 +808,8 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
                         horizontalArrangement = Arrangement.spacedBy(if (useFullTabTitles) 4.dp else 2.dp),
                     ) {
                         CorewatchTabStrip(
-                            activeTab = state.activeTab,
-                            displayCount = snap.displays.size,
+                            activeTab = chrome.activeTab,
+                            displayCount = chrome.displayCount,
                             useFullTabTitles = useFullTabTitles,
                             useUltraCompactTabTitles = useUltraCompactTabTitles,
                             onSelectTab = vm::selectTab,
@@ -557,14 +821,10 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
                         horizontalArrangement = Arrangement.spacedBy(if (totalWidth >= 600.dp) 4.dp else 2.dp),
                     ) {
                         if (usableCaptionWidth < 220.dp) {
-                            WattagePill(
-                                levelPercent = snap.battery.levelPercent,
-                                watts = snap.battery.watts,
-                                isCharging = snap.battery.isCharging,
-                            )
+                            wattagePill()
                         }
                         CorewatchActionToolbarButtons(
-                            state = state,
+                            chrome = chrome,
                             vm = vm,
                             caffeineActive = caffeineActive,
                             showCaffeineLabel = showCaffeineLabel,
@@ -579,7 +839,7 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
 
 @Composable
 private fun CorewatchActionToolbarButtons(
-    state: CorewatchUiState,
+    chrome: TitleBarChromeState,
     vm: CorewatchViewModel,
     caffeineActive: Boolean,
     showCaffeineLabel: Boolean,
@@ -623,10 +883,10 @@ private fun CorewatchActionToolbarButtons(
         color = cs.surfaceContainerHigh,
         modifier = Modifier
             .testTag("btn_sampling_rate")
-            .semantics { contentDescription = "Cycle Sampling Interval (${state.samplingInterval.label})" },
+            .semantics { contentDescription = "Cycle Sampling Interval (${chrome.samplingInterval.label})" },
     ) {
         Text(
-            text = state.samplingInterval.label,
+            text = chrome.samplingInterval.label,
             style = CorewatchMonoTypography.hudSmall,
             color = cs.primary,
             maxLines = 1,
@@ -640,8 +900,8 @@ private fun CorewatchActionToolbarButtons(
         modifier = Modifier.size(btnSize).testTag("btn_pause_resume"),
     ) {
         Icon(
-            if (state.isPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-            contentDescription = if (state.isPaused) "Resume telemetry" else "Pause telemetry",
+            if (chrome.isPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+            contentDescription = if (chrome.isPaused) "Resume telemetry" else "Pause telemetry",
             modifier = Modifier.size(16.dp),
         )
     }
@@ -685,7 +945,7 @@ private fun CorewatchActionToolbarButtons(
     ) {
         Icon(
             Icons.Outlined.DarkMode,
-            contentDescription = "Cycle Theme (${state.themeMode.label})",
+            contentDescription = "Cycle Theme (${chrome.themeMode.label})",
             modifier = Modifier.size(16.dp),
         )
     }
@@ -2040,11 +2300,7 @@ private fun MemoryStorageTab(state: CorewatchUiState) {
 // ------------------------------------------------------------------------ Tab 4: Display / Displays
 
 @Composable
-private fun DisplaysTab(state: CorewatchUiState, vm: CorewatchViewModel) {
-    val cs = MaterialTheme.colorScheme
-    val snap = state.snapshot
-    val hist = state.history
-
+private fun DisplaysTab(vm: CorewatchViewModel) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -2052,29 +2308,62 @@ private fun DisplaysTab(state: CorewatchUiState, vm: CorewatchViewModel) {
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        val displayCount = snap.displays.size
-        val headerLabel = if (displayCount == 1) {
-            val sub = if (snap.externalDisplayCount > 0) "1 external" else "1 built-in"
-            "Connected Display (1 total · $sub)"
-        } else {
-            "Connected Displays ($displayCount total · ${snap.externalDisplayCount} external)"
-        }
-        Text(
-            text = headerLabel,
-            style = MaterialTheme.typography.titleMedium,
+        DisplaysListSection(vm = vm)
+        FrameJankCardHost(vm = vm)
+    }
+}
+
+private data class DisplaysListSlice(
+    val displays: List<DisplaySpec>,
+    val externalDisplayCount: Int,
+)
+
+@Composable
+private fun DisplaysListSection(vm: CorewatchViewModel) {
+    val slice by vm.collectSliceAsState("displays_list") { s ->
+        DisplaysListSlice(
+            displays = s.snapshot.displays,
+            externalDisplayCount = s.snapshot.externalDisplayCount,
         )
+    }
+    val displayCount = slice.displays.size
+    val headerLabel = if (displayCount == 1) {
+        val sub = if (slice.externalDisplayCount > 0) "1 external" else "1 built-in"
+        "Connected Display (1 total · $sub)"
+    } else {
+        "Connected Displays ($displayCount total · ${slice.externalDisplayCount} external)"
+    }
+    Text(
+        text = headerLabel,
+        style = MaterialTheme.typography.titleMedium,
+    )
 
-        for (disp in snap.displays) {
-            DisplayCard(disp = disp)
-        }
+    for (disp in slice.displays) {
+        DisplayCard(disp = disp)
+    }
+}
 
-        // Dropped & Janky Frames (Rolling 5-Min Window, VRR-Aware, System-Wide GraphicsStats + FrameMetrics Fallback)
-        val jank = snap.frameJank
-        Surface(
-            shape = RoundedCornerShape(14.dp),
-            color = cs.surfaceContainer,
-            modifier = Modifier.fillMaxWidth().testTag("frame_jank_card"),
-        ) {
+private data class FrameJankCardSlice(
+    val frameJank: FrameJankSnapshot,
+    val jankPercentSamples: List<Float>,
+)
+
+@Composable
+private fun FrameJankCardHost(vm: CorewatchViewModel) {
+    val cs = MaterialTheme.colorScheme
+    val slice by vm.collectSliceAsState("frame_jank_card") { s ->
+        FrameJankCardSlice(
+            frameJank = s.snapshot.frameJank,
+            jankPercentSamples = s.history.jankPercentSamples,
+        )
+    }
+    // Dropped & Janky Frames (Rolling 5-Min Window, VRR-Aware, System-Wide GraphicsStats)
+    val jank = slice.frameJank
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = cs.surfaceContainer,
+        modifier = Modifier.fillMaxWidth().testTag("frame_jank_card"),
+    ) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -2168,7 +2457,7 @@ private fun DisplaysTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                 }
 
                 SparklineCanvas(
-                    samples = hist.jankPercentSamples,
+                    samples = slice.jankPercentSamples,
                     lineColor = cs.tertiary,
                     gridColor = cs.outlineVariant.copy(alpha = 0.4f),
                     minFloor = 0f,
@@ -2247,7 +2536,6 @@ private fun DisplaysTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                     }
                 }
             }
-        }
     }
 }
 

@@ -23,9 +23,12 @@ import com.droid.corewatch.service.CaffeineController
 import com.droid.corewatch.ui.theme.ThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -137,6 +140,12 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _state = MutableStateFlow(CorewatchUiState())
     val state: StateFlow<CorewatchUiState> = _state.asStateFlow()
+
+    internal fun <T> sliceFlow(selector: (CorewatchUiState) -> T): Pair<Flow<T>, T> =
+        state.map(selector).distinctUntilChanged() to selector(_state.value)
+
+    internal fun <K> stateFilteredBy(keySelector: (CorewatchUiState) -> K): Pair<Flow<CorewatchUiState>, CorewatchUiState> =
+        state.distinctUntilChanged { old, new -> keySelector(old) == keySelector(new) } to _state.value
 
     init {
         CaffeineController.init(app.applicationContext)
