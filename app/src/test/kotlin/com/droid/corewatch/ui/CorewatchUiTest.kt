@@ -2536,4 +2536,95 @@ class CorewatchUiTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun adaptiveChargeLimitThermalHalSystemWideLmkdAndNetworkInterfaceMtuRenderAccurately() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val tempRoot = java.nio.file.Files.createTempDirectory("corewatch_v115_test").toFile()
+        val lockedPsi = java.io.File(tempRoot, "psi_memory_missing")
+        val vmstatFile = java.io.File(tempRoot, "vmstat").apply {
+            writeText("nr_free_pages 50000\noom_kill 2\n")
+        }
+        val emptyNetRoot = java.io.File(tempRoot, "net").apply { mkdirs() }
+        try {
+            val collector = com.droid.corewatch.data.TelemetryCollector(
+                context = app,
+                procPsiMemoryFile = lockedPsi,
+                procVmstatFile = vmstatFile,
+                netSysfsRoot = emptyNetRoot,
+            )
+            val sampled = collector.sample(CaffeineConfig(), nowElapsedMs = 5_000L)
+            assertFalse(sampled.lmkd.psiReadable)
+            assertEquals(2L, sampled.lmkd.vmstatOomKills)
+
+            val adaptiveBattery = BatteryPowerCalculator.computeSnapshot(
+                levelPercent = 80,
+                isCharging = false,
+                pluggedType = 2,
+                rawVoltage = 16_610,
+                rawCurrentNow = 0L,
+                rawTemperatureTenthsC = 278,
+                cycleCount = 27,
+                healthCode = 1,
+                isPluggedIn = true,
+                batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_NOT_CHARGING,
+                isChargeLimited = true,
+                maxChargingWatts = 96f,
+            )
+            val thermalHalSensors = com.droid.corewatch.data.SysfsParsers.parseThermalServiceDump(
+                """
+                Current temperatures from HAL:
+                	Temperature{mValue=34.0, mType=0, mName=ddr-soc-thermistor, mStatus=0}
+                	Temperature{mValue=48.0, mType=0, mName=regulator-thermistor, mStatus=0}
+                	Temperature{mValue=35.0, mType=2, mName=charger-thermistor, mStatus=0}
+                """.trimIndent(),
+            ) + ThermalSensorReading("battery", "Battery Pack", 27.8f, "BatteryManager")
+
+            val snap = sampled.copy(
+                battery = adaptiveBattery,
+                thermalSensors = thermalHalSensors,
+                lmkd = sampled.lmkd.copy(isSystemWide = true, psiReadable = false, vmstatOomKills = 2L),
+                wifi = WifiTelemetrySnapshot(isConnected = true, interfaceName = "wlan0", mtu = 1500),
+                ethernet = EthernetTelemetrySnapshot(isConnected = true, interfaceName = "eth0", mtu = 1500),
+            )
+
+            val vm = CorewatchViewModel(app)
+            vm.setSnapshotForTesting(snap)
+
+            composeRule.setContent {
+                CorewatchTheme(dark = true) {
+                    CorewatchAppRoot(vm = vm)
+                }
+            }
+            composeRule.waitForIdle()
+
+            // Header pill shows 80% 0.0W (not fabricated +46.5W)
+            composeRule.onNodeWithText("80% 0.0W").assertIsDisplayed()
+
+            // Tab 0 shows real ThermalHAL hardware thermistors
+            composeRule.onNodeWithText("ddr-soc-thermistor (ThermalHAL · CPU)", substring = true)
+                .performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("regulator-thermistor (ThermalHAL · CPU)", substring = true)
+                .performScrollTo().assertIsDisplayed()
+
+            // Tab 1 shows Adaptive Charge Limit 0.0 W, 0 mA, and Health: Unknown
+            composeRule.onNodeWithTag("tab_1").performClick()
+            composeRule.onNodeWithText("0.0 W (Adaptive Charge Limit · USB-C PD / AC)").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Current: 0 mA", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Health: Unknown", substring = true).performScrollTo().assertIsDisplayed()
+
+            // Tab 2 shows SYSTEM-WIDE LMKD, PSI Memory: Restricted (SELinux), and Kernel OOM Kills: 2
+            composeRule.onNodeWithTag("tab_2").performClick()
+            composeRule.onNodeWithText("SYSTEM-WIDE LMKD").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("PSI Memory: Restricted (SELinux)", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Kernel OOM Kills: 2", substring = true).performScrollTo().assertIsDisplayed()
+
+            // Tab 4 shows MTU 1500 on both wlan0 and eth0
+            composeRule.onNodeWithTag("tab_4").performClick()
+            composeRule.onNodeWithText("Interface: wlan0 (MTU 1500)", substring = true).performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithText("Interface: eth0 (MTU 1500)", substring = true).performScrollTo().assertIsDisplayed()
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

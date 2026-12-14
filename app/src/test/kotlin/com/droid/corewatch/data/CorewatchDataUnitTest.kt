@@ -2024,4 +2024,183 @@ class CorewatchDataUnitTest {
         assertTrue(mdActiveIoctl.contains("`4%` active (`700 MHz`"))
         assertTrue(mdActiveIoctl.contains("`Active` (`950 / 2000 MHz`, NCE `543 MHz`"))
     }
+
+    @Test
+    fun batteryAdaptiveChargeLimitZeroCurrentAndUnknownHealthAreAccurate() {
+        // Plugged into 96W USB-C PD at 80% adaptive charge limit: status = NOT_CHARGING, current = 0 uA
+        val adaptivePaused = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 80,
+            isCharging = false,
+            pluggedType = 2, // BATTERY_PLUGGED_USB
+            rawVoltage = 16_610,
+            rawCurrentNow = 0L,
+            rawTemperatureTenthsC = 278,
+            cycleCount = 27,
+            healthCode = 1, // BATTERY_HEALTH_UNKNOWN
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_NOT_CHARGING,
+            isChargeLimited = true,
+            maxChargingWatts = 96f,
+        )
+        assertFalse(adaptivePaused.isCharging)
+        assertTrue(adaptivePaused.isPluggedIn)
+        assertTrue(adaptivePaused.isCurrentAvailable)
+        assertEquals(0f, adaptivePaused.watts, 0.001f)
+        assertEquals(0f, adaptivePaused.currentMa, 0.001f)
+        assertEquals(PowerSource.UsbPd, adaptivePaused.powerSource)
+        assertNull(adaptivePaused.estimatedRemainingHours)
+        assertEquals("0.0 W", adaptivePaused.formattedWattsLabel)
+        assertEquals("0.0W", adaptivePaused.formattedCompactWattsLabel)
+        assertEquals("0 mA", adaptivePaused.formattedCurrentMaLabel)
+        assertEquals("Unknown", adaptivePaused.healthLabel)
+        assertEquals("0.0 W (Adaptive Charge Limit · USB-C PD / AC)", adaptivePaused.statusSummary)
+
+        // Plugged in, not charging (non-adaptive)
+        val notCharging = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 55,
+            isCharging = false,
+            pluggedType = 1,
+            rawVoltage = 12_000,
+            rawCurrentNow = 0L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 12,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_NOT_CHARGING,
+            isChargeLimited = false,
+        )
+        assertEquals("0.0 W (Plugged via USB-C PD / AC · Not Charging)", notCharging.statusSummary)
+        assertNull(notCharging.estimatedRemainingHours)
+
+        // Unavailable current sensor (Long.MIN_VALUE) must not fabricate wattage
+        val missingCurrent = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 65,
+            isCharging = false,
+            pluggedType = 0,
+            rawVoltage = 11_400,
+            rawCurrentNow = Long.MIN_VALUE,
+            rawTemperatureTenthsC = 290,
+            cycleCount = 5,
+            healthCode = 2,
+            isPluggedIn = false,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_DISCHARGING,
+        )
+        assertFalse(missingCurrent.isCurrentAvailable)
+        assertEquals(0f, missingCurrent.watts, 0.001f)
+        assertEquals("N/A", missingCurrent.formattedWattsLabel)
+        assertEquals("N/A", missingCurrent.formattedCompactWattsLabel)
+        assertEquals("N/A", missingCurrent.formattedCurrentMaLabel)
+        assertNull(missingCurrent.estimatedRemainingHours)
+        assertTrue(missingCurrent.statusSummary.startsWith("N/A (Discharging"))
+    }
+
+    @Test
+    fun parseThermalServiceDumpPrefersLiveHalSensorsAndFiltersMetricsVirtualAndBcl() {
+        val sample = """
+            IsStatusOverride: false
+            Thermal Status: 0
+            Cached temperatures:
+            	Temperature{mValue=59.0, mType=0, mName=regulator-thermistor, mStatus=0}
+            	Temperature{mValue=40.0, mType=0, mName=ddr-soc-thermistor, mStatus=0}
+            HAL Ready: true
+            Current temperatures from HAL:
+            	Temperature{mValue=35.0, mType=-1, mName=charger-thermistor-METRICS, mStatus=0}
+            	Temperature{mValue=48000.0, mType=-1, mName=VIRTUAL-TSR1-PL1-PID, mStatus=0}
+            	Temperature{mValue=4.2, mType=6, mName=bcl-voltage, mStatus=0}
+            	Temperature{mValue=35.0, mType=2, mName=charger-thermistor, mStatus=0}
+            	Temperature{mValue=34.0, mType=0, mName=ddr-soc-thermistor, mStatus=0}
+            	Temperature{mValue=48.000004, mType=0, mName=regulator-thermistor, mStatus=0}
+            	Temperature{mValue=33850.0, mType=-1, mName=TSR0, mStatus=0}
+            	Temperature{mValue=NaN, mType=1, mName=gpu-broken, mStatus=0}
+            Current cooling devices from HAL:
+            	CoolingDevice{mValue=0, mType=1, mName=TCHG}
+        """.trimIndent()
+
+        val sensors = SysfsParsers.parseThermalServiceDump(sample)
+        assertEquals(3, sensors.size)
+        // CPU/SoC thermistor prioritized ahead of regulator VRM and charger
+        assertEquals("ddr-soc-thermistor", sensors[0].name)
+        assertEquals(34.0f, sensors[0].celsius, 0.01f)
+        assertEquals("ThermalHAL · CPU", sensors[0].source)
+        assertEquals("regulator-thermistor", sensors[1].name)
+        assertEquals(48.0f, sensors[1].celsius, 0.01f)
+        assertEquals("charger-thermistor", sensors[2].name)
+        assertEquals(35.0f, sensors[2].celsius, 0.01f)
+        assertEquals("ThermalHAL · Battery", sensors[2].source)
+
+        // Fallback to Cached temperatures when live HAL block is absent (including millidegree normalization)
+        val cachedOnly = """
+            Cached temperatures:
+            	Temperature{mValue=41500.0, mType=3, mName=skin-chassis, mStatus=0}
+        """.trimIndent()
+        val cachedSensors = SysfsParsers.parseThermalServiceDump(cachedOnly)
+        assertEquals(1, cachedSensors.size)
+        assertEquals("skin-chassis", cachedSensors[0].name)
+        assertEquals(41.5f, cachedSensors[0].celsius, 0.01f)
+        assertEquals("ThermalHAL · Skin", cachedSensors[0].source)
+    }
+
+    @Test
+    fun parseActivityExitInfoDumpAndVmstatOomKillsTrackSystemWideLmkd() {
+        val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+        val nowWallMs = dateFormat.parse("2026-12-14 17:10:00.000")!!.time
+        val sampleDump = """
+            ACTIVITY MANAGER PROCESS EXIT INFO (dumpsys activity exit-info)
+              package: com.example.heavy
+                Historical Process Exit for uid=1010150
+                    ApplicationExitInfo #0:
+                      timestamp=2026-12-14 17:08:30.250 pid=4201 realUid=1010150 packageUid=1010150 definingUid=1010150 user=10 startSeq=12
+                      process=com.example.heavy reason=3 (LOW MEMORY) subreason=0 (UNKNOWN) status=0
+                      importance=400 pss=256.5MB rss=312MB state=empty trace=null
+                    ApplicationExitInfo #1:
+                      timestamp=2026-12-14 17:09:10.000 pid=4202 realUid=1010150 packageUid=1010150 definingUid=1010150 user=10 startSeq=13
+                      process=com.example.heavy:bg reason=9 (EXCESSIVE RESOURCE USAGE) subreason=7 (EXCESSIVE CPU USAGE) status=0
+                      importance=400 pss=512KB rss=128MB state=empty trace=null
+                    ApplicationExitInfo #2:
+                      timestamp=2026-12-14 17:09:40.000 pid=4203 realUid=1010150 packageUid=1010150 definingUid=1010150 user=10 startSeq=14
+                      process=com.example.heavy reason=16 (PACKAGE UPDATED) subreason=0 (UNKNOWN) status=0
+                      importance=400 pss=100MB rss=120MB state=empty trace=null
+                    ApplicationExitInfo #3:
+                      timestamp=2026-12-14 16:50:00.000 pid=4204 realUid=1010150 packageUid=1010150 definingUid=1010150 user=10 startSeq=15
+                      process=com.example.old reason=3 (LOW MEMORY) subreason=0 (UNKNOWN) status=0
+                      importance=400 pss=64MB rss=90MB state=empty trace=null
+        """.trimIndent()
+
+        val events = LmkdDumpParser.parseActivityExitInfoDump(sampleDump, nowWallMs = nowWallMs, windowMs = 300_000L)
+        assertEquals(2, events.size)
+        // Newest first
+        assertEquals("com.example.heavy:bg", events[0].processName)
+        assertEquals(4202, events[0].pid)
+        assertEquals(512L, events[0].pssKb)
+        assertEquals("Excessive Resource", events[0].reason)
+        assertEquals("com.example.heavy", events[1].processName)
+        assertEquals(4201, events[1].pid)
+        assertEquals((256.5 * 1024.0).toLong(), events[1].pssKb)
+        assertEquals("LMKD Low Memory", events[1].reason)
+
+        // /proc/vmstat oom_kill parsing
+        val vmstatSample = """
+            nr_free_pages 400000
+            pgscan_kswapd 12
+            oom_kill 3
+            compact_stall 0
+        """.trimIndent()
+        assertEquals(3L, SysfsParsers.parseVmstatOomKills(vmstatSample))
+        assertEquals(0L, SysfsParsers.parseVmstatOomKills("nr_free_pages 100\n"))
+
+        // Markdown report includes LMKD scope and kernel OOM kills
+        val md = DiagnosticReportBuilder.buildMarkdownReport(
+            SystemTelemetrySnapshot(
+                lmkd = LmkdTelemetrySnapshot(
+                    killCount5m = 2,
+                    recentKills5m = events,
+                    vmstatOomKills = 3L,
+                    isSystemWide = true,
+                    psiReadable = false,
+                ),
+            ),
+        )
+        assertTrue(md.contains("SYSTEM-WIDE LMKD"))
+        assertTrue(md.contains("OOM `3`"))
+    }
 }

@@ -24,8 +24,8 @@ android {
     applicationId = "com.droid.corewatch"
     minSdk = 26
     targetSdk = 36
-    versionCode = 6
-    versionName = "1.1.4"
+    versionCode = 7
+    versionName = "1.1.5"
     // Universal APK bundling 16KB-aligned x86_64 and arm64-v8a JNI bridges with pure-Kotlin fallbacks.
   }
 

@@ -3,6 +3,7 @@
 
 package com.droid.corewatch.data
 
+import java.text.SimpleDateFormat
 import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -402,9 +403,115 @@ data class LmkdTelemetrySnapshot(
     val psiMemoryFullAvg10: Float = 0f,
     val vmstatOomKills: Long = 0L,
     val isSystemWide: Boolean = false,
+    val psiReadable: Boolean = true,
 ) {
     val scopeBadgeLabel: String
         get() = if (isSystemWide) "SYSTEM-WIDE LMKD" else "AMS EXIT-INFO + PSI"
+}
+
+/**
+ * Parses `dumpsys activity exit-info` into system-wide low-memory / excessive-resource kill events
+ * within the requested rolling wall-clock window.
+ */
+object LmkdDumpParser {
+    private val TIMESTAMP_REGEX = Regex("""timestamp=(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d{3})""")
+    private val PID_REGEX = Regex("""\bpid=(\d+)""")
+    private val PROCESS_REGEX = Regex("""\bprocess=([^\s]+)""")
+    private val REASON_REGEX = Regex("""\breason=(\d+)""")
+    private val PSS_REGEX = Regex("""\bpss=([0-9]+(?:\.[0-9]+)?)(B|KB|MB|GB)?\b""", RegexOption.IGNORE_CASE)
+
+    fun parseActivityExitInfoDump(
+        text: String,
+        nowWallMs: Long,
+        windowMs: Long = 300_000L,
+    ): List<LmkdKillEvent> {
+        if (text.isBlank()) return emptyList()
+        val cutoffWallMs = nowWallMs - windowMs.coerceAtLeast(1_000L)
+        val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).apply {
+            isLenient = false
+        }
+
+        val results = ArrayList<LmkdKillEvent>()
+        val seenKeys = HashSet<String>()
+
+        var inEntry = false
+        var entryTimestampMs = -1L
+        var entryPid = 0
+        var entryProcess = ""
+        var entryReasonCode = -1
+        var entryPssKb = 0L
+
+        fun flushEntry() {
+            if (!inEntry) return
+            inEntry = false
+            val isLowMemKill = entryReasonCode == 3 || entryReasonCode == 9
+            if (!isLowMemKill) return
+            if (entryTimestampMs <= 0L || entryTimestampMs < cutoffWallMs || entryTimestampMs > nowWallMs + 60_000L) {
+                return
+            }
+            val procName = SysfsParsers.sanitizeSensorName(entryProcess, "process")
+            val dedupeKey = "$entryTimestampMs|$entryPid|$procName"
+            if (!seenKeys.add(dedupeKey)) return
+            val reasonLabel = if (entryReasonCode == 3) "LMKD Low Memory" else "Excessive Resource"
+            results += LmkdKillEvent(
+                timestampMs = entryTimestampMs,
+                processName = procName,
+                pid = entryPid.coerceAtLeast(0),
+                pssKb = entryPssKb.coerceAtLeast(0L),
+                reason = reasonLabel,
+            )
+        }
+
+        for (line in text.lineSequence().take(40_000)) {
+            val trimmed = line.trim()
+            if (trimmed.startsWith("ApplicationExitInfo #")) {
+                flushEntry()
+                inEntry = true
+                entryTimestampMs = -1L
+                entryPid = 0
+                entryProcess = ""
+                entryReasonCode = -1
+                entryPssKb = 0L
+                continue
+            }
+            if (!inEntry) continue
+            if (trimmed.startsWith("package:") || trimmed.startsWith("Historical Process Exit")) {
+                flushEntry()
+                continue
+            }
+            if (entryTimestampMs <= 0L && trimmed.contains("timestamp=")) {
+                TIMESTAMP_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { ts ->
+                    entryTimestampMs = runCatching { dateFormat.parse(ts)?.time ?: -1L }.getOrDefault(-1L)
+                }
+                PID_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                    entryPid = it
+                }
+            }
+            if (entryProcess.isEmpty() && trimmed.contains("process=")) {
+                PROCESS_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let {
+                    entryProcess = it
+                }
+                REASON_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.toIntOrNull()?.let {
+                    entryReasonCode = it
+                }
+            }
+            if (trimmed.contains("pss=")) {
+                PSS_REGEX.find(trimmed)?.let { m ->
+                    val amount = m.groupValues[1].toDoubleOrNull() ?: 0.0
+                    val unit = m.groupValues[2].uppercase(Locale.US)
+                    entryPssKb = when (unit) {
+                        "GB" -> (amount * 1024.0 * 1024.0).toLong()
+                        "MB" -> (amount * 1024.0).toLong()
+                        "KB" -> amount.toLong()
+                        "B" -> (amount / 1024.0).toLong()
+                        else -> amount.toLong()
+                    }.coerceAtLeast(0L)
+                }
+            }
+        }
+        flushEntry()
+        return results.sortedByDescending { it.timestampMs }
+    }
 }
 
 /**

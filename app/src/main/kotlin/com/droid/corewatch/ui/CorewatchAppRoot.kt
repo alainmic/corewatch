@@ -243,8 +243,8 @@ private data class ThermalPillState(
 
 private data class WattagePillState(
     val levelPercent: Int,
-    val watts: Float,
-    val isCharging: Boolean,
+    val formattedCompactWatts: String,
+    val isExternallyPowered: Boolean,
 )
 
 private data class CpuBadgeState(
@@ -568,14 +568,14 @@ private fun LiveWattagePill(vm: CorewatchViewModel) {
     val pill by vm.collectSliceAsState("pill_wattage") { s ->
         WattagePillState(
             levelPercent = s.snapshot.battery.levelPercent,
-            watts = s.snapshot.battery.watts,
-            isCharging = s.snapshot.battery.isCharging,
+            formattedCompactWatts = s.snapshot.battery.formattedCompactWattsLabel,
+            isExternallyPowered = s.snapshot.battery.isCharging || s.snapshot.battery.isPluggedIn,
         )
     }
     WattagePill(
         levelPercent = pill.levelPercent,
-        watts = pill.watts,
-        isCharging = pill.isCharging,
+        formattedCompactWatts = pill.formattedCompactWatts,
+        isExternallyPowered = pill.isExternallyPowered,
     )
 }
 
@@ -656,8 +656,8 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
         wattagePill = {
             WattagePill(
                 levelPercent = snap.battery.levelPercent,
-                watts = snap.battery.watts,
-                isCharging = snap.battery.isCharging,
+                formattedCompactWatts = snap.battery.formattedCompactWattsLabel,
+                isExternallyPowered = snap.battery.isCharging || snap.battery.isPluggedIn,
             )
         },
         cpuBadge = {
@@ -1031,8 +1031,8 @@ private fun ThermalPill(
 @Composable
 private fun WattagePill(
     levelPercent: Int,
-    watts: Float,
-    isCharging: Boolean,
+    formattedCompactWatts: String,
+    isExternallyPowered: Boolean,
 ) {
     val cs = MaterialTheme.colorScheme
     Surface(
@@ -1041,9 +1041,9 @@ private fun WattagePill(
         modifier = Modifier.testTag("pill_wattage"),
     ) {
         Text(
-            text = String.format(Locale.US, "%d%% %+.1fW", levelPercent, watts),
+            text = String.format(Locale.US, "%d%% %s", levelPercent, formattedCompactWatts),
             style = CorewatchMonoTypography.hudSmall,
-            color = if (isCharging) cs.secondary else cs.tertiary,
+            color = if (isExternallyPowered) cs.secondary else cs.tertiary,
             maxLines = 1,
             softWrap = false,
             modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
@@ -1428,10 +1428,10 @@ internal fun MiniHudView(
                     // 4. Battery Wattage & Time Remaining Sparkline Row
                     MiniHudSparklineCard(
                         title = "BATTERY (${snap.battery.levelPercent}% · ${snap.battery.powerSource.label})",
-                        primaryValue = String.format(Locale.US, "%+.1f W", snap.battery.watts),
+                        primaryValue = snap.battery.formattedWattsLabel,
                         subValue = String.format(Locale.US, "%d mV · Peak %.1f W", snap.battery.voltageMv, hist.batteryPeakWatts),
                         samples = hist.batteryWattsSamples,
-                        lineColor = if (snap.battery.isCharging) cs.secondary else cs.tertiary,
+                        lineColor = if (snap.battery.isCharging || snap.battery.isPluggedIn) cs.secondary else cs.tertiary,
                         maxCeiling = 65f,
                         cardAlpha = cardAlpha,
                     )
@@ -1937,20 +1937,21 @@ private fun BatteryPowerTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    val isExtPowered = batt.isCharging || batt.isPluggedIn
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
-                            if (batt.isCharging) Icons.Outlined.BatteryChargingFull else Icons.Outlined.Bolt,
+                            if (isExtPowered) Icons.Outlined.BatteryChargingFull else Icons.Outlined.Bolt,
                             contentDescription = null,
-                            tint = if (batt.isCharging) cs.secondary else cs.tertiary,
+                            tint = if (isExtPowered) cs.secondary else cs.tertiary,
                             modifier = Modifier.size(20.dp),
                         )
                         Spacer(Modifier.width(8.dp))
                         Text("Live Battery Power Flow (W = V × I)", style = MaterialTheme.typography.titleMedium)
                     }
                     Text(
-                        text = String.format(Locale.US, "%+.1f W", batt.watts),
+                        text = batt.formattedWattsLabel,
                         style = CorewatchMonoTypography.metricLarge,
-                        color = if (batt.isCharging) cs.secondary else cs.tertiary,
+                        color = if (isExtPowered) cs.secondary else cs.tertiary,
                     )
                 }
                 Text(
@@ -1961,10 +1962,10 @@ private fun BatteryPowerTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                 Text(
                     text = String.format(
                         Locale.US,
-                        "Charge: %d%% · Voltage: %d mV · Current: %+.0f mA · Temp: %s · Cycles: %d · Health: %s · Session Peak: %.1f W (Avg %.1f W)",
+                        "Charge: %d%% · Voltage: %d mV · Current: %s · Temp: %s · Cycles: %d · Health: %s · Session Peak: %.1f W (Avg %.1f W)",
                         batt.levelPercent,
                         batt.voltageMv,
-                        batt.currentMa,
+                        batt.formattedCurrentMaLabel,
                         formatTemp(batt.temperatureCelsius, state.useFahrenheit),
                         batt.cycleCount,
                         batt.healthLabel,
@@ -1976,7 +1977,7 @@ private fun BatteryPowerTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                 )
                 SparklineCanvas(
                     samples = hist.batteryWattsSamples,
-                    lineColor = if (batt.isCharging) cs.secondary else cs.tertiary,
+                    lineColor = if (batt.isCharging || batt.isPluggedIn) cs.secondary else cs.tertiary,
                     gridColor = cs.outlineVariant.copy(alpha = 0.4f),
                     minFloor = 0f,
                     maxCeiling = 65f,
@@ -2234,13 +2235,23 @@ private fun MemoryStorageTab(state: CorewatchUiState) {
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("LMKD Invocations & PSI Pressure (Last 5 Mins)", style = MaterialTheme.typography.titleMedium)
+                        val psiPart = if (lmkd.psiReadable) {
+                            String.format(
+                                Locale.US,
+                                "PSI Memory (10s): some %.2f%% / full %.2f%%",
+                                lmkd.psiMemorySomeAvg10,
+                                lmkd.psiMemoryFullAvg10,
+                            )
+                        } else {
+                            "PSI Memory: Restricted (SELinux)"
+                        }
                         Text(
                             text = String.format(
                                 Locale.US,
-                                "Rolling 5-minute LMKD kill count · Trim Level: %s · PSI Memory (10s): some %.2f%% / full %.2f%%",
+                                "Rolling 5-minute LMKD kill count · Trim Level: %s · %s · Kernel OOM Kills: %d",
                                 lmkd.trimLevelLabel,
-                                lmkd.psiMemorySomeAvg10,
-                                lmkd.psiMemoryFullAvg10,
+                                psiPart,
+                                lmkd.vmstatOomKills,
                             ),
                             style = CorewatchMonoTypography.hudSmall,
                             color = cs.onSurfaceVariant,
@@ -2249,12 +2260,12 @@ private fun MemoryStorageTab(state: CorewatchUiState) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
-                            color = cs.surfaceContainerHigh,
+                            color = if (lmkd.isSystemWide) cs.secondaryContainer else cs.surfaceContainerHigh,
                         ) {
                             Text(
                                 text = lmkd.scopeBadgeLabel,
                                 style = CorewatchMonoTypography.hudSmall,
-                                color = cs.onSurfaceVariant,
+                                color = if (lmkd.isSystemWide) cs.onSecondaryContainer else cs.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                             )
                         }

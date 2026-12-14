@@ -344,6 +344,151 @@ object SysfsParsers {
     }
 
     /**
+     * Parses `dumpsys thermalservice` output (Android ThermalHAL AIDL/HIDL) into deduplicated
+     * hardware [ThermalSensorReading]s. Prefers live `Current temperatures from HAL:` entries and
+     * falls back to `Cached temperatures:` when HAL rows are absent. Filters out non-temperature
+     * BCL sensors (`mType` 6..8) and virtual/metrics duplicate rows when real hardware sensors exist.
+     */
+    fun parseThermalServiceDump(text: String): List<ThermalSensorReading> {
+        if (text.isBlank()) return emptyList()
+        data class RawHalTemp(val name: String, val type: Int, val celsius: Float)
+
+        val halRows = ArrayList<RawHalTemp>()
+        val cachedRows = ArrayList<RawHalTemp>()
+        var section = 0 // 0 = other, 1 = cached, 2 = hal
+        for (line in text.lineSequence().take(1024)) {
+            val trimmed = line.trim()
+            when {
+                trimmed.startsWith("Current temperatures from HAL:", ignoreCase = true) -> {
+                    section = 2
+                    continue
+                }
+                trimmed.startsWith("Cached temperatures:", ignoreCase = true) -> {
+                    section = 1
+                    continue
+                }
+                trimmed.startsWith("Current cooling devices", ignoreCase = true) ||
+                    trimmed.startsWith("Temperature static thresholds", ignoreCase = true) ||
+                    trimmed.startsWith("Temperature headroom", ignoreCase = true) ||
+                    trimmed.startsWith("HAL Ready:", ignoreCase = true) -> {
+                    section = 0
+                    continue
+                }
+            }
+            if (section == 0 || !trimmed.startsWith("Temperature{")) continue
+            val m = THERMAL_SERVICE_ROW_REGEX.find(trimmed) ?: continue
+            val rawVal = m.groupValues[1].toFloatOrNull() ?: continue
+            if (!rawVal.isFinite()) continue
+            val mType = m.groupValues[2].toIntOrNull() ?: -1
+            // Android Temperature.TYPE_BCL_VOLTAGE (6), TYPE_BCL_CURRENT (7), TYPE_BCL_PERCENTAGE (8)
+            // are battery-current-limiter metrics, not Celsius temperatures.
+            if (mType in 6..8) continue
+            val celsius = normalizeThermalCelsius(rawVal) ?: continue
+            val name = sanitizeSensorName(m.groupValues[3], "")
+            if (name.isEmpty()) continue
+            val row = RawHalTemp(name = name, type = mType, celsius = celsius)
+            if (section == 2) halRows += row else cachedRows += row
+        }
+
+        val activeRows = if (halRows.isNotEmpty()) halRows else cachedRows
+        if (activeRows.isEmpty()) return emptyList()
+
+        // Prefer real hardware sensors (mType >= 0 or non-virtual / non-metrics) over duplicated
+        // `-METRICS` / `VIRTUAL-*` PID entries.
+        val nonVirtual = activeRows.filter { row ->
+            val upper = row.name.uppercase(Locale.US)
+            row.type >= 0 || (!upper.endsWith("-METRICS") && !upper.startsWith("VIRTUAL-"))
+        }
+        val typedOnly = nonVirtual.filter { it.type >= 0 }
+        val chosen = when {
+            typedOnly.isNotEmpty() -> typedOnly
+            nonVirtual.isNotEmpty() -> nonVirtual
+            else -> activeRows
+        }
+
+        // Deduplicate by lowercase sensor name, preferring higher-priority typed entries.
+        val deduped = LinkedHashMap<String, RawHalTemp>()
+        for (row in chosen) {
+            val key = row.name.lowercase(Locale.US)
+            val prev = deduped[key]
+            if (prev == null || (prev.type < 0 && row.type >= 0)) {
+                deduped[key] = row
+            }
+        }
+
+        return deduped.values
+            .sortedWith(
+                compareBy<RawHalTemp> { thermalHalTypePriority(it.type, it.name) }
+                    .thenBy { it.name.lowercase(Locale.US) },
+            )
+            .mapIndexed { idx, row ->
+                val rounded = kotlin.math.round(row.celsius * 10f) / 10f
+                ThermalSensorReading(
+                    id = "hal:$idx:${row.name}",
+                    name = row.name,
+                    celsius = rounded,
+                    source = thermalHalSourceLabel(row.type),
+                )
+            }
+    }
+
+    /**
+     * Parses `/proc/vmstat` text and returns the cumulative kernel `oom_kill` count (`0L` if absent).
+     */
+    fun parseVmstatOomKills(text: String): Long {
+        if (text.isBlank()) return 0L
+        for (line in text.lineSequence().take(512)) {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("oom_kill")) continue
+            val parts = trimmed.split(WHITESPACE_REGEX)
+            if (parts.size >= 2 && parts[0] == "oom_kill") {
+                return parts[1].toLongOrNull()?.coerceAtLeast(0L) ?: 0L
+            }
+        }
+        return 0L
+    }
+
+    private fun normalizeThermalCelsius(raw: Float): Float? {
+        if (!raw.isFinite()) return null
+        val c = when {
+            kotlin.math.abs(raw) >= 1_000f -> raw / 1_000f
+            kotlin.math.abs(raw) >= 200f -> raw / 10f
+            else -> raw
+        }
+        return if (c in -40f..150f) c else null
+    }
+
+    private fun thermalHalTypePriority(mType: Int, name: String): Int {
+        val lower = name.lowercase(Locale.US)
+        return when (mType) {
+            0 -> if (lower.contains("regulator") || lower.contains("vrm")) 2 else 0 // CPU / SoC first, VRM after
+            13 -> 0 // SOC
+            1 -> 1 // GPU
+            9, 10 -> 1 // NPU / TPU
+            3 -> 3 // SKIN
+            2 -> 4 // BATTERY / CHARGER
+            4 -> 5 // USB_PORT
+            else -> if (mType >= 0) 6 else 7
+        }
+    }
+
+    private fun thermalHalSourceLabel(mType: Int): String = when (mType) {
+        0 -> "ThermalHAL · CPU"
+        1 -> "ThermalHAL · GPU"
+        2 -> "ThermalHAL · Battery"
+        3 -> "ThermalHAL · Skin"
+        4 -> "ThermalHAL · USB"
+        5 -> "ThermalHAL · PA"
+        9 -> "ThermalHAL · NPU"
+        10 -> "ThermalHAL · TPU"
+        11 -> "ThermalHAL · Display"
+        12 -> "ThermalHAL · Modem"
+        13 -> "ThermalHAL · SoC"
+        14 -> "ThermalHAL · Wi-Fi"
+        else -> "ThermalHAL"
+    }
+
+    /**
      * Parses `/proc/meminfo` text into [MemorySnapshot]. Missing or corrupt fields default safely to `0L`
      * and `availableBytes` never exceeds `totalBytes`.
      */
@@ -644,4 +789,7 @@ object SysfsParsers {
     private val WHITESPACE_REGEX = Regex("\\s+")
     private val PROFILE_BRACKET_REGEX = Regex("\\[([^\\]]+)]")
     private val PSI_AVG10_REGEX = Regex("avg10=([0-9]+(?:\\.[0-9]+)?)")
+    private val THERMAL_SERVICE_ROW_REGEX = Regex(
+        """Temperature\{mValue=([^,]+),\s*mType=(-?\d+),\s*mName=([^,}]+)""",
+    )
 }

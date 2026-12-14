@@ -1,5 +1,5 @@
-v1.1.4 (Build 6)
-• Filtered HWUI 4950ms CPU overflow sentinel buckets from Dropped Frames slot synthesis
-• Scoped Compose state reads per header pill, tab, and card to cut 1 Hz idle recomposition overhead
-• Updated Display tab screenshots and docs for the Beta Dropped & Janky Frames card
-• Live NPU metric-streamer clocks, 120Hz GPU telemetry, VRR residency, Wi-Fi 7, Bluetooth & USB inspector
+v1.1.5 (Build 7)
+• Fixed Battery Power Flow fabricating +2800 mA when plugged in at 0 mA (Adaptive Charge Limit / Not Charging) and mapped BATTERY_HEALTH_UNKNOWN accurately
+• Added ThermalHAL (dumpsys thermalservice) live hardware thermistor telemetry when thermal sysfs/hwmon are SELinux-restricted and DUMP is granted
+• Added system-wide LMKD kill tracking via dumpsys activity exit-info, /proc/vmstat kernel OOM kills, and SELinux-aware PSI status
+• Kept Caffeine Auto-on-AC active when plugged into external power under Adaptive Charge Limit

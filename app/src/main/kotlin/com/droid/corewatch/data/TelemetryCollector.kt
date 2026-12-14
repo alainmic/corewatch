@@ -76,6 +76,7 @@ class TelemetryCollector(
     private val accelSysfsRoot: File = File("/sys/class/accel"),
     private val procCpuInfoFile: File = File("/proc/cpuinfo"),
     private val procPsiMemoryFile: File = File("/proc/pressure/memory"),
+    private val procVmstatFile: File = File("/proc/vmstat"),
     private val usbSysfsRoot: File = File("/sys/bus/usb/devices"),
     private val netSysfsRoot: File = File("/sys/class/net"),
     val vrrAndFrameTracker: VrrAndFrameWindowTracker = VrrAndFrameWindowTracker(),
@@ -204,6 +205,27 @@ class TelemetryCollector(
     private val graphicsStatsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "corewatch-gfx-stats").apply { isDaemon = true }
     }
+    private val systemDumpExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "corewatch-sys-dump").apply { isDaemon = true }
+    }
+    @Volatile
+    private var lastThermalDumpSampleElapsedMs: Long = 0L
+    @Volatile
+    private var thermalDumpRefreshInFlight: Boolean = false
+    @Volatile
+    private var cachedThermalServiceSensors: List<ThermalSensorReading> = emptyList()
+    @Volatile
+    private var thermalDumpDenied: Boolean = false
+    @Volatile
+    private var lastExitInfoDumpSampleElapsedMs: Long = 0L
+    @Volatile
+    private var exitInfoDumpRefreshInFlight: Boolean = false
+    @Volatile
+    private var exitInfoDumpDenied: Boolean = false
+    @Volatile
+    private var cachedExitInfoDumpText: String = ""
+    @Volatile
+    private var cachedExitInfoDumpValid: Boolean = false
     @Volatile
     private var lastGfxStatsSampleElapsedMs: Long = 0L
     @Volatile
@@ -227,6 +249,8 @@ class TelemetryCollector(
     fun resetWindowCounters() {
         gfxStatsGeneration += 1L
         lastGfxStatsSampleElapsedMs = 0L
+        lastThermalDumpSampleElapsedMs = 0L
+        lastExitInfoDumpSampleElapsedMs = 0L
         gpuActualFreqRing.clear()
         vrrAndFrameTracker.reset()
         usbHotplugTracker.reset()
@@ -305,7 +329,7 @@ class TelemetryCollector(
         val gpu = readGpu(nowElapsedMs)
         val npu = readNpu(nowElapsedMs)
         val headroom = readThermalHeadroom(pm, thermalLevel, battery.temperatureCelsius)
-        val thermalSensors = readThermalSensors(battery.temperatureCelsius, headroom, cpuCores)
+        val thermalSensors = readThermalSensors(battery.temperatureCelsius, headroom, cpuCores, nowElapsedMs)
         val memory = readMemory(am)
         val storage = readStorage()
         val displays = readDisplays(dm, nowElapsedMs)
@@ -321,7 +345,7 @@ class TelemetryCollector(
             defaultHz = primaryHz,
             hasDumpPermission = hasGfxStatsPerm,
         )
-        val lmkd = readLmkd(am)
+        val lmkd = readLmkd(am, nowElapsedMs)
         val netBundle = readConnectivityBundle(nowElapsedMs)
         val bluetooth = readBluetooth(nowElapsedMs)
         val usbPeripherals = readUsbPeripherals(nowElapsedMs)
@@ -329,7 +353,7 @@ class TelemetryCollector(
         val caffeineEval = CaffeinePolicy.evaluate(
             config = caffeineConfig,
             batteryPercent = battery.levelPercent,
-            isCharging = battery.isCharging,
+            isCharging = battery.isCharging || battery.isPluggedIn,
             externalDisplayCount = displays.count { !it.isBuiltIn },
             nowElapsedMs = nowElapsedMs,
         )
@@ -481,6 +505,7 @@ class TelemetryCollector(
         batteryTempC: Float,
         headroom: Float,
         cpuCores: List<CpuCoreReading>,
+        nowElapsedMs: Long,
     ): List<ThermalSensorReading> {
         val zones = ArrayList<Pair<String, String>>()
         if (thermalSysfsReadable != false) {
@@ -515,6 +540,28 @@ class TelemetryCollector(
         }
         val parsed = SysfsParsers.parseThermalReadings(zones, hwmons)
         if (parsed.isNotEmpty()) return parsed
+
+        // When /sys/class/thermal & /sys/class/hwmon are SELinux-restricted, query live hardware
+        // thermistors via `dumpsys thermalservice` (ThermalHAL) if `DUMP` permission is granted.
+        val hasDumpPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.DUMP,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasDumpPerm) {
+            scheduleThermalServiceDumpRefresh(nowElapsedMs)
+            val halSensors = cachedThermalServiceSensors
+            if (halSensors.isNotEmpty()) {
+                val hasBatteryPack = halSensors.any { it.name.equals("Battery Pack", ignoreCase = true) }
+                return if (hasBatteryPack) {
+                    halSensors
+                } else {
+                    halSensors + ThermalSensorReading("battery", "Battery Pack", batteryTempC, "BatteryManager")
+                }
+            }
+        } else {
+            cachedThermalServiceSensors = emptyList()
+        }
+
         val avgLoad = if (cpuCores.isEmpty()) 0.25f else cpuCores.map { it.utilizationFraction }.average().toFloat()
         val estSocTemp = (batteryTempC + 6f + (avgLoad * 18f) + (headroom.coerceIn(0f, 1.2f) * 8f))
             .coerceIn(batteryTempC, 98f)
@@ -525,6 +572,50 @@ class TelemetryCollector(
         )
     }
 
+    private fun scheduleThermalServiceDumpRefresh(nowElapsedMs: Long) {
+        if (thermalDumpDenied || thermalDumpRefreshInFlight) return
+        val dt = nowElapsedMs - lastThermalDumpSampleElapsedMs
+        if (lastThermalDumpSampleElapsedMs != 0L && dt in 0L until 2_000L) return
+        thermalDumpRefreshInFlight = true
+        lastThermalDumpSampleElapsedMs = nowElapsedMs
+        runCatching {
+            systemDumpExecutor.execute {
+                try {
+                    val proc = ProcessBuilder("/system/bin/dumpsys", "thermalservice")
+                        .redirectErrorStream(true)
+                        .start()
+                    val sb = StringBuilder(16_384)
+                    proc.inputStream.bufferedReader().use { reader ->
+                        var linesRead = 0
+                        while (linesRead < 1_024 && sb.length < 131_072) {
+                            val line = reader.readLine() ?: break
+                            linesRead++
+                            sb.appendLine(line)
+                        }
+                    }
+                    runCatching { proc.destroy() }
+                    val output = sb.toString()
+                    if (output.contains("Can't find service", ignoreCase = true) ||
+                        output.contains("Permission Denial", ignoreCase = true)
+                    ) {
+                        thermalDumpDenied = true
+                    } else {
+                        val parsed = SysfsParsers.parseThermalServiceDump(output)
+                        if (parsed.isNotEmpty()) {
+                            cachedThermalServiceSensors = parsed
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort; fall back to PowerManager + BatteryManager sensors.
+                } finally {
+                    thermalDumpRefreshInFlight = false
+                }
+            }
+        }.onFailure {
+            thermalDumpRefreshInFlight = false
+        }
+    }
+
     private fun readBattery(bm: BatteryManager?): BatterySnapshot {
         val sticky: Intent? = runCatching {
             context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
@@ -532,13 +623,17 @@ class TelemetryCollector(
 
         val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.takeIf { it > 0 } ?: 100
-        val pct = if (level >= 0) ((level * 100f) / scale).toInt() else (bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: 85)
+        val pct = if (level >= 0) {
+            ((level * 100f) / scale).toInt()
+        } else {
+            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 } ?: 85
+        }
         val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
-            ?: BatteryManager.BATTERY_STATUS_CHARGING
+            ?: BatteryManager.BATTERY_STATUS_UNKNOWN
         val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 1
+        val isPluggedIn = plugged != 0
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            status == BatteryManager.BATTERY_STATUS_FULL ||
-            plugged != 0
+            (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn)
         val voltage = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 11_800)?.takeIf { it > 0 } ?: 11_800
         val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 310)?.takeIf { it > 0 } ?: 310
         val cycles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -546,14 +641,36 @@ class TelemetryCollector(
         } else {
             0
         }
-        val health = sticky?.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_GOOD)
-            ?: BatteryManager.BATTERY_HEALTH_GOOD
+        val health = sticky?.getIntExtra(BatteryManager.EXTRA_HEALTH, BatteryManager.BATTERY_HEALTH_UNKNOWN)
+            ?: BatteryManager.BATTERY_HEALTH_UNKNOWN
+        val chargingPolicy = sticky?.getIntExtra("charging_policy", 0)?.takeIf { it > 0 }
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                sticky?.getIntExtra(BatteryManager.EXTRA_CHARGING_STATUS, 0) ?: 0
+            } else {
+                0
+            }
+        val isChargeLimited = isPluggedIn &&
+            status == BatteryManager.BATTERY_STATUS_NOT_CHARGING &&
+            pct < 100 &&
+            (chargingPolicy in 2..4 || pct in 75..95)
+        val maxChargeCurrUa = sticky?.getIntExtra("max_charging_current", 0)?.coerceAtLeast(0) ?: 0
+        val maxChargeVoltUv = sticky?.getIntExtra("max_charging_voltage", 0)?.coerceAtLeast(0) ?: 0
+        val maxChargingWatts = if (maxChargeCurrUa > 0 && maxChargeVoltUv > 0) {
+            ((maxChargeCurrUa.toDouble() / 1_000_000.0) * (maxChargeVoltUv.toDouble() / 1_000_000.0)).toFloat()
+        } else {
+            0f
+        }
 
-        val currentNow = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
-            ?.takeIf { it != Long.MIN_VALUE && it != 0L }
-            ?: bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
-                ?.takeIf { it != Long.MIN_VALUE && it != 0L }
-            ?: if (isCharging) 2_800_000L else -720_000L
+        val rawCurrentNow = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            ?.takeIf { it != Long.MIN_VALUE }
+        val rawCurrentAvg = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+            ?.takeIf { it != Long.MIN_VALUE }
+        val currentNow = when {
+            rawCurrentNow != null && rawCurrentNow != 0L -> rawCurrentNow
+            rawCurrentAvg != null && rawCurrentAvg != 0L -> rawCurrentAvg
+            rawCurrentNow == 0L || rawCurrentAvg == 0L -> 0L
+            else -> Long.MIN_VALUE
+        }
 
         val energyNwh = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER) ?: Long.MIN_VALUE
         val chargeUah = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) ?: 0
@@ -569,6 +686,10 @@ class TelemetryCollector(
             healthCode = health,
             energyCounterNwh = energyNwh,
             chargeCounterUah = chargeUah,
+            isPluggedIn = isPluggedIn,
+            batteryStatus = status,
+            isChargeLimited = isChargeLimited,
+            maxChargingWatts = maxChargingWatts,
         )
     }
 
@@ -604,31 +725,58 @@ class TelemetryCollector(
         )
     }
 
-    private fun readLmkd(am: ActivityManager?): LmkdTelemetrySnapshot {
-        val kills = ArrayList<LmkdKillEvent>()
-        val cutoffWallMs = System.currentTimeMillis() - 300_000L
-        if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            runCatching {
-                val exits = am.getHistoricalProcessExitReasons(null, 0, 32)
-                for (ex in exits) {
-                    if (ex.timestamp < cutoffWallMs) continue
-                    val isLowMemKill = ex.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
-                        ex.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
-                    if (isLowMemKill) {
-                        val reasonStr = if (ex.reason == ApplicationExitInfo.REASON_LOW_MEMORY) "LMKD Low Memory" else "Excessive Resource"
-                        kills += LmkdKillEvent(
-                            timestampMs = ex.timestamp,
-                            processName = SysfsParsers.sanitizeSensorName(ex.processName, "process"),
-                            pid = ex.pid,
-                            pssKb = ex.pss.coerceAtLeast(0L),
-                            reason = reasonStr,
-                        )
+    private fun readLmkd(am: ActivityManager?, nowElapsedMs: Long): LmkdTelemetrySnapshot {
+        val nowWallMs = System.currentTimeMillis()
+        val hasDumpPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.DUMP,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasDumpPerm) {
+            scheduleExitInfoDumpRefresh(nowElapsedMs)
+        } else {
+            cachedExitInfoDumpValid = false
+            cachedExitInfoDumpText = ""
+        }
+
+        val isSystemWide: Boolean
+        val kills: List<LmkdKillEvent> = if (hasDumpPerm && cachedExitInfoDumpValid) {
+            isSystemWide = true
+            LmkdDumpParser.parseActivityExitInfoDump(
+                text = cachedExitInfoDumpText,
+                nowWallMs = nowWallMs,
+            )
+        } else {
+            isSystemWide = false
+            val selfKills = ArrayList<LmkdKillEvent>()
+            val cutoffWallMs = nowWallMs - 300_000L
+            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching {
+                    val exits = am.getHistoricalProcessExitReasons(null, 0, 32)
+                    for (ex in exits) {
+                        if (ex.timestamp < cutoffWallMs) continue
+                        val isLowMemKill = ex.reason == ApplicationExitInfo.REASON_LOW_MEMORY ||
+                            ex.reason == ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE
+                        if (isLowMemKill) {
+                            val reasonStr = if (ex.reason == ApplicationExitInfo.REASON_LOW_MEMORY) "LMKD Low Memory" else "Excessive Resource"
+                            selfKills += LmkdKillEvent(
+                                timestampMs = ex.timestamp,
+                                processName = SysfsParsers.sanitizeSensorName(ex.processName, "process"),
+                                pid = ex.pid,
+                                pssKb = ex.pss.coerceAtLeast(0L),
+                                reason = reasonStr,
+                            )
+                        }
                     }
                 }
             }
+            selfKills
         }
-        val psiText = readSmallFile(procPsiMemoryFile, maxBytes = 1024).orEmpty()
-        val (someAvg10, fullAvg10) = SysfsParsers.parsePsiMemoryAvg10(psiText)
+
+        val psiRaw = readSmallFile(procPsiMemoryFile, maxBytes = 1024)
+        val psiReadable = !psiRaw.isNullOrBlank()
+        val (someAvg10, fullAvg10) = SysfsParsers.parsePsiMemoryAvg10(psiRaw.orEmpty())
+        val vmstatText = readSmallFile(procVmstatFile, maxBytes = 64 * 1024).orEmpty()
+        val vmstatOomKills = SysfsParsers.parseVmstatOomKills(vmstatText)
 
         return LmkdTelemetrySnapshot(
             killCount5m = kills.size,
@@ -636,9 +784,54 @@ class TelemetryCollector(
             trimLevelLabel = lastTrimLevelLabel,
             psiMemorySomeAvg10 = someAvg10,
             psiMemoryFullAvg10 = fullAvg10,
-            vmstatOomKills = 0L,
-            isSystemWide = false,
+            vmstatOomKills = vmstatOomKills,
+            isSystemWide = isSystemWide,
+            psiReadable = psiReadable,
         )
+    }
+
+    private fun scheduleExitInfoDumpRefresh(nowElapsedMs: Long) {
+        if (exitInfoDumpDenied || exitInfoDumpRefreshInFlight) return
+        val dt = nowElapsedMs - lastExitInfoDumpSampleElapsedMs
+        if (lastExitInfoDumpSampleElapsedMs != 0L && dt in 0L until 5_000L) return
+        exitInfoDumpRefreshInFlight = true
+        lastExitInfoDumpSampleElapsedMs = nowElapsedMs
+        runCatching {
+            systemDumpExecutor.execute {
+                try {
+                    val proc = ProcessBuilder("/system/bin/dumpsys", "activity", "exit-info")
+                        .redirectErrorStream(true)
+                        .start()
+                    val sb = StringBuilder(65_536)
+                    proc.inputStream.bufferedReader().use { reader ->
+                        var linesRead = 0
+                        while (linesRead < 40_000 && sb.length < 4_194_304) {
+                            val line = reader.readLine() ?: break
+                            linesRead++
+                            sb.appendLine(line)
+                        }
+                    }
+                    runCatching { proc.destroy() }
+                    val output = sb.toString()
+                    if (output.contains("Can't find service", ignoreCase = true) ||
+                        output.contains("Permission Denial", ignoreCase = true)
+                    ) {
+                        exitInfoDumpDenied = true
+                    } else if (output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
+                        output.contains("ApplicationExitInfo #", ignoreCase = true)
+                    ) {
+                        cachedExitInfoDumpText = output
+                        cachedExitInfoDumpValid = true
+                    }
+                } catch (_: Throwable) {
+                    // Best-effort; retain previous snapshot or fall back to self exit-info.
+                } finally {
+                    exitInfoDumpRefreshInFlight = false
+                }
+            }
+        }.onFailure {
+            exitInfoDumpRefreshInFlight = false
+        }
     }
 
     private fun readStorage(): StorageSummary {

@@ -234,7 +234,7 @@ object DiagnosticReportBuilder {
                 ),
             )
             appendLine(
-                "| **Memory & zram Swap** | RAM: `${formatGiB(snapshot.memory.usedBytes)} / ${formatGiB(snapshot.memory.totalBytes)}` (`${ramPct}%`, AMS Threshold `${formatGiB(snapshot.memory.amsThresholdBytes)}`) · Swap: `${formatGiB(snapshot.memory.swapUsedBytes)} / ${formatGiB(snapshot.memory.swapTotalBytes)}` (`${swapPct}%`) · LMKD 5m: `${snapshot.lmkd.killCount5m} kills` |",
+                "| **Memory & zram Swap** | RAM: `${formatGiB(snapshot.memory.usedBytes)} / ${formatGiB(snapshot.memory.totalBytes)}` (`${ramPct}%`, AMS Threshold `${formatGiB(snapshot.memory.amsThresholdBytes)}`) · Swap: `${formatGiB(snapshot.memory.swapUsedBytes)} / ${formatGiB(snapshot.memory.swapTotalBytes)}` (`${swapPct}%`) · LMKD 5m: `${snapshot.lmkd.killCount5m} kills` (`${snapshot.lmkd.scopeBadgeLabel}`, OOM `${snapshot.lmkd.vmstatOomKills}`) |",
             )
             val frameScopeToken = when {
                 snapshot.frameJank.isSystemWideGraphicsStats ->
