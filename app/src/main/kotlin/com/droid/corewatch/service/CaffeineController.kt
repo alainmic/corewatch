@@ -120,9 +120,28 @@ object CaffeineController {
             ?: BatteryManager.BATTERY_STATUS_UNKNOWN
         val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val isPluggedIn = plugged != 0
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            (isPluggedIn && status != BatteryManager.BATTERY_STATUS_DISCHARGING) ||
-            (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
+        val bmIsCharging = runCatching { bm?.isCharging == true }.getOrDefault(false)
+        val rawCurrentProp = runCatching { bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) }
+            .getOrNull()
+            ?.takeIf { it != Long.MIN_VALUE }
+        val rawCurrentAvg = runCatching { bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) }
+            .getOrNull()
+            ?.takeIf { it != Long.MIN_VALUE }
+        val rawCurrentNow = when {
+            rawCurrentProp != null && rawCurrentProp != 0L -> rawCurrentProp
+            rawCurrentAvg != null && rawCurrentAvg != 0L -> rawCurrentAvg
+            rawCurrentProp == 0L || rawCurrentAvg == 0L -> 0L
+            else -> Long.MIN_VALUE
+        }
+        val isPausedOnExternalPower = isPluggedIn &&
+            (status == BatteryManager.BATTERY_STATUS_NOT_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL)
+        val isNetNegativeOnExternal =
+            isPausedOnExternalPower && rawCurrentNow != Long.MIN_VALUE && rawCurrentNow < 0L
+        val isExternallySustained = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            (isPausedOnExternalPower && !isNetNegativeOnExternal) ||
+            ((sticky == null || (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn)) &&
+                bmIsCharging)
         val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val externalDisplayCount = runCatching {
             dm?.displays?.count { it.displayId != Display.DEFAULT_DISPLAY } ?: 0
@@ -130,7 +149,7 @@ object CaffeineController {
         return CaffeinePolicy.evaluate(
             config = config,
             batteryPercent = batteryPercent,
-            isCharging = isCharging,
+            isCharging = isExternallySustained,
             externalDisplayCount = externalDisplayCount,
             nowElapsedMs = nowElapsedMs,
         )

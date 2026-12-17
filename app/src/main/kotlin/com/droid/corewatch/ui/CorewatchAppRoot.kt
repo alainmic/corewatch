@@ -570,7 +570,7 @@ private fun LiveWattagePill(vm: CorewatchViewModel) {
         WattagePillState(
             levelPercent = s.snapshot.battery.levelPercent,
             formattedCompactWatts = s.snapshot.battery.formattedCompactWattsLabel,
-            isExternallyPowered = s.snapshot.battery.isCharging || s.snapshot.battery.isPluggedIn,
+            isExternallyPowered = s.snapshot.battery.isExternallySustained,
         )
     }
     WattagePill(
@@ -658,7 +658,7 @@ internal fun CorewatchTitleBar(state: CorewatchUiState, vm: CorewatchViewModel, 
             WattagePill(
                 levelPercent = snap.battery.levelPercent,
                 formattedCompactWatts = snap.battery.formattedCompactWattsLabel,
-                isExternallyPowered = snap.battery.isCharging || snap.battery.isPluggedIn,
+                isExternallyPowered = snap.battery.isExternallySustained,
             )
         },
         cpuBadge = {
@@ -1432,7 +1432,7 @@ internal fun MiniHudView(
                         primaryValue = snap.battery.formattedWattsLabel,
                         subValue = String.format(Locale.US, "%d mV · Peak %.1f W", snap.battery.voltageMv, hist.batteryPeakWatts),
                         samples = hist.batteryWattsSamples,
-                        lineColor = if (snap.battery.isCharging || snap.battery.isPluggedIn) cs.secondary else cs.tertiary,
+                        lineColor = if (snap.battery.isExternallySustained) cs.secondary else cs.tertiary,
                         maxCeiling = 65f,
                         cardAlpha = cardAlpha,
                     )
@@ -1938,7 +1938,7 @@ private fun BatteryPowerTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val isExtPowered = batt.isCharging || batt.isPluggedIn
+                    val isExtPowered = batt.isExternallySustained
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             if (isExtPowered) Icons.Outlined.BatteryChargingFull else Icons.Outlined.Bolt,
@@ -1978,7 +1978,7 @@ private fun BatteryPowerTab(state: CorewatchUiState, vm: CorewatchViewModel) {
                 )
                 SparklineCanvas(
                     samples = hist.batteryWattsSamples,
-                    lineColor = if (batt.isCharging || batt.isPluggedIn) cs.secondary else cs.tertiary,
+                    lineColor = if (batt.isExternallySustained) cs.secondary else cs.tertiary,
                     gridColor = cs.outlineVariant.copy(alpha = 0.4f),
                     minFloor = 0f,
                     maxCeiling = 65f,

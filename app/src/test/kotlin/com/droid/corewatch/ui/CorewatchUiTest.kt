@@ -3168,25 +3168,34 @@ class CorewatchUiTest {
             org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedLogcatCodecKey"),
         )
 
-        // 2. invalidateThermalAndExitInfoCaches(), invalidateWifiCaches(), and
-        // invalidateGraphicsStatsCache() clear sticky denials and throttle timestamps.
+        // 2. invalidateThermalAndExitInfoCaches(), invalidateWifiCaches(),
+        // invalidateGraphicsStatsCache(), invalidateUsbCaches(), invalidateBluetoothCaches(), and
+        // resetWindowCounters() clear sticky denials and throttle timestamps.
         org.robolectric.util.ReflectionHelpers.setField(collector, "thermalDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "exitInfoDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "wifiDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "graphicsStatsDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "usbDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "btStackDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastThermalDumpSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastExitInfoDumpSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastWifiDumpsysSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastGfxStatsSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastUsbDumpsysSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastBtStackSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "CA")
 
         collector.invalidateThermalAndExitInfoCaches()
         collector.invalidateWifiCaches()
         collector.invalidateGraphicsStatsCache()
+        collector.invalidateUsbCaches()
+        collector.invalidateBluetoothCaches()
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "thermalDumpDenied"))
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "exitInfoDumpDenied"))
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "wifiDumpDenied"))
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "graphicsStatsDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "usbDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "btStackDumpDenied"))
         assertEquals(
             0L,
             org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastThermalDumpSampleElapsedMs"),
@@ -3203,9 +3212,23 @@ class CorewatchUiTest {
             0L,
             org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastGfxStatsSampleElapsedMs"),
         )
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastUsbDumpsysSampleElapsedMs"),
+        )
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastBtStackSampleElapsedMs"),
+        )
         assertNull(
             org.robolectric.util.ReflectionHelpers.getField<String?>(collector, "latestBeaconCountry80211d"),
         )
+
+        org.robolectric.util.ReflectionHelpers.setField(collector, "usbDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "btStackDumpDenied", true)
+        collector.resetWindowCounters()
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "usbDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "btStackDumpDenied"))
 
         // 3. close() clears beacon country and cached Wi-Fi scan/capability snapshots.
         org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "DE")
@@ -3324,5 +3347,136 @@ class CorewatchUiTest {
         assertTrue(chargingSnap.battery.isExternallySustained)
         assertTrue(chargingSnap.caffeineEvaluation.isActive)
         assertFalse(chargingSnap.caffeineEvaluation.cutoffTriggered)
+    }
+
+    @Test
+    fun unknownOrNetNegativePluggedBatteryFailsClosedInCollectorAndCaffeineController() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val bm = app.getSystemService(android.os.BatteryManager::class.java)
+        val shadowBm = org.robolectric.Shadows.shadowOf(bm)
+
+        fun stickyBatteryCtx(status: Int, plugged: Int, level: Int): android.content.Context =
+            object : android.content.ContextWrapper(app) {
+                override fun getApplicationContext(): android.content.Context = this
+
+                override fun registerReceiver(
+                    receiver: android.content.BroadcastReceiver?,
+                    filter: android.content.IntentFilter?,
+                ): android.content.Intent? =
+                    if (receiver == null &&
+                        filter?.hasAction(android.content.Intent.ACTION_BATTERY_CHANGED) == true
+                    ) {
+                        android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                            putExtra(android.os.BatteryManager.EXTRA_STATUS, status)
+                            putExtra(android.os.BatteryManager.EXTRA_PLUGGED, plugged)
+                            putExtra(android.os.BatteryManager.EXTRA_LEVEL, level)
+                            putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                            putExtra(android.os.BatteryManager.EXTRA_VOLTAGE, 11_400)
+                            putExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 300)
+                        }
+                    } else {
+                        super.registerReceiver(receiver, filter)
+                    }
+            }
+
+        val manualCfg = CaffeineConfig(duration = CaffeineDuration.Indefinite, activatedAtElapsedMs = 1_000L)
+        val autoAcCfg = CaffeineConfig(autoOnAcCharging = true)
+
+        try {
+            // 1. BATTERY_STATUS_UNKNOWN + EXTRA_PLUGGED != 0 + bm.isCharging == false fails closed.
+            shadowBm.setIsCharging(false)
+            shadowBm.setLongProperty(
+                android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW,
+                Long.MIN_VALUE,
+            )
+            shadowBm.setLongProperty(
+                android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE,
+                Long.MIN_VALUE,
+            )
+            val unknownPluggedCtx = stickyBatteryCtx(
+                status = android.os.BatteryManager.BATTERY_STATUS_UNKNOWN,
+                plugged = android.os.BatteryManager.BATTERY_PLUGGED_AC,
+                level = 10,
+            )
+            val unknownCollector =
+                trackCollector(com.droid.corewatch.data.TelemetryCollector(unknownPluggedCtx))
+            val unknownManualSnap = unknownCollector.sample(manualCfg, nowElapsedMs = 2_000L)
+            assertTrue(unknownManualSnap.battery.isPluggedIn)
+            assertFalse(unknownManualSnap.battery.isCharging)
+            assertFalse(unknownManualSnap.battery.isExternallySustained)
+            assertTrue(unknownManualSnap.caffeineEvaluation.cutoffTriggered)
+            assertFalse(unknownManualSnap.caffeineEvaluation.isActive)
+
+            val unknownAutoSnap = unknownCollector.sample(autoAcCfg, nowElapsedMs = 3_000L)
+            assertFalse(unknownAutoSnap.caffeineEvaluation.isActive)
+
+            val unknownControllerManual =
+                CaffeineController.evaluateCurrent(unknownPluggedCtx, manualCfg, nowElapsedMs = 2_000L)
+            assertTrue(unknownControllerManual.cutoffTriggered)
+            assertFalse(unknownControllerManual.isActive)
+
+            val unknownControllerAuto =
+                CaffeineController.evaluateCurrent(unknownPluggedCtx, autoAcCfg, nowElapsedMs = 3_000L)
+            assertFalse(unknownControllerAuto.isActive)
+
+            // When bm.isCharging == true under BATTERY_STATUS_UNKNOWN + plugged-in, treat as charging.
+            shadowBm.setIsCharging(true)
+            val unknownChargingSnap = unknownCollector.sample(autoAcCfg, nowElapsedMs = 4_000L)
+            assertTrue(unknownChargingSnap.battery.isCharging)
+            assertTrue(unknownChargingSnap.battery.isExternallySustained)
+            assertTrue(unknownChargingSnap.caffeineEvaluation.isActive)
+            assertFalse(unknownChargingSnap.caffeineEvaluation.cutoffTriggered)
+
+            val unknownControllerCharging =
+                CaffeineController.evaluateCurrent(unknownPluggedCtx, autoAcCfg, nowElapsedMs = 4_000L)
+            assertTrue(unknownControllerCharging.isActive)
+            assertFalse(unknownControllerCharging.cutoffTriggered)
+
+            // 2. BATTERY_STATUS_NOT_CHARGING + plugged-in + negative current fails closed in both paths.
+            shadowBm.setIsCharging(false)
+            shadowBm.setLongProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW, -500_000L)
+            val notChargingCtx = stickyBatteryCtx(
+                status = android.os.BatteryManager.BATTERY_STATUS_NOT_CHARGING,
+                plugged = android.os.BatteryManager.BATTERY_PLUGGED_AC,
+                level = 10,
+            )
+            val notChargingCollector =
+                trackCollector(com.droid.corewatch.data.TelemetryCollector(notChargingCtx))
+            val netNegManualSnap = notChargingCollector.sample(manualCfg, nowElapsedMs = 5_000L)
+            assertTrue(netNegManualSnap.battery.isPluggedIn)
+            assertFalse(netNegManualSnap.battery.isCharging)
+            assertFalse(netNegManualSnap.battery.isExternallySustained)
+            assertTrue(netNegManualSnap.caffeineEvaluation.cutoffTriggered)
+            assertFalse(netNegManualSnap.caffeineEvaluation.isActive)
+
+            val netNegControllerManual =
+                CaffeineController.evaluateCurrent(notChargingCtx, manualCfg, nowElapsedMs = 5_000L)
+            assertTrue(netNegControllerManual.cutoffTriggered)
+            assertFalse(netNegControllerManual.isActive)
+
+            val netNegControllerAuto =
+                CaffeineController.evaluateCurrent(notChargingCtx, autoAcCfg, nowElapsedMs = 5_000L)
+            assertFalse(netNegControllerAuto.isActive)
+
+            // 3. BATTERY_STATUS_NOT_CHARGING + plugged-in + 0 mA (adaptive charge limit) stays sustained.
+            shadowBm.setLongProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW, 0L)
+            val adaptiveLimitSnap = notChargingCollector.sample(autoAcCfg, nowElapsedMs = 6_000L)
+            assertTrue(adaptiveLimitSnap.battery.isExternallySustained)
+            assertTrue(adaptiveLimitSnap.caffeineEvaluation.isActive)
+
+            val adaptiveLimitController =
+                CaffeineController.evaluateCurrent(notChargingCtx, autoAcCfg, nowElapsedMs = 6_000L)
+            assertTrue(adaptiveLimitController.isActive)
+        } finally {
+            shadowBm.setIsCharging(false)
+            shadowBm.setLongProperty(
+                android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW,
+                Long.MIN_VALUE,
+            )
+            shadowBm.setLongProperty(
+                android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE,
+                Long.MIN_VALUE,
+            )
+        }
     }
 }

@@ -247,6 +247,8 @@ class TelemetryCollector(
     @Volatile
     private var btStackRefreshInFlight: Boolean = false
     @Volatile
+    private var btStackDumpDenied: Boolean = false
+    @Volatile
     private var cachedBtDumpsysText: String = ""
     @Volatile
     private var btDumpsysGeneration: Long = 0L
@@ -294,6 +296,8 @@ class TelemetryCollector(
     private var lastUsbDumpsysSampleElapsedMs: Long = 0L
     @Volatile
     private var usbDumpsysRefreshInFlight: Boolean = false
+    @Volatile
+    private var usbDumpDenied: Boolean = false
     @Volatile
     private var cachedUsbDumpsysText: String = ""
     private val graphicsStatsExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -563,6 +567,7 @@ class TelemetryCollector(
         usbHotplugTracker.reset()
         invalidateWifiCaches()
         invalidateUsbCaches()
+        invalidateBluetoothCaches()
     }
 
     fun invalidateGraphicsStatsCache() {
@@ -589,6 +594,7 @@ class TelemetryCollector(
     }
 
     fun invalidateUsbCaches() {
+        usbDumpDenied = false
         lastUsbSampleElapsedMs = 0L
         lastUsbDumpsysSampleElapsedMs = 0L
         usbTopologyDirty = true
@@ -598,6 +604,7 @@ class TelemetryCollector(
     fun invalidateBluetoothCaches() {
         a2dpCodecStatusDenied = false
         a2dpCodecDirty = true
+        btStackDumpDenied = false
         lastBtStackSampleElapsedMs = 0L
         synchronized(privilegedCacheLock) {
             cachedLogcatCodecKey = ""
@@ -957,8 +964,8 @@ class TelemetryCollector(
         val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val isPluggedIn = plugged != 0
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn) ||
-            (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
+            ((sticky == null || (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn)) &&
+                runCatching { bm?.isCharging == true }.getOrDefault(false))
         val voltage = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 11_800)?.takeIf { it > 0 } ?: 11_800
         val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
             ?.takeIf { it in -400..1500 } ?: 310
@@ -2759,7 +2766,9 @@ class TelemetryCollector(
 
         if (hasDumpPerm) {
             val elapsedSinceLast = nowElapsedMs - lastBtStackSampleElapsedMs
-            if (!closed.get() && !btStackRefreshInFlight && (lastBtStackSampleElapsedMs == 0L || elapsedSinceLast >= 3_000L || elapsedSinceLast < 0L)) {
+            if (!closed.get() && !btStackDumpDenied && !btStackRefreshInFlight &&
+                (lastBtStackSampleElapsedMs == 0L || elapsedSinceLast >= 3_000L || elapsedSinceLast < 0L)
+            ) {
                 btStackRefreshInFlight = true
                 lastBtStackSampleElapsedMs = nowElapsedMs
                 runCatching {
@@ -2772,7 +2781,18 @@ class TelemetryCollector(
                                     maxChars = 2_097_152,
                                 )
                             }.getOrDefault("")
-                            if (dumpOut.isNotBlank()) {
+                            if (dumpOut.contains("Permission Denial", ignoreCase = true) ||
+                                dumpOut.contains("Can't find service", ignoreCase = true)
+                            ) {
+                                btStackDumpDenied = true
+                                synchronized(privilegedCacheLock) {
+                                    cachedBtDumpsysText = ""
+                                    btDumpsysGeneration++
+                                    cachedLogcatCodecKey = ""
+                                    cachedLogcatCodecSnapshot = null
+                                    cachedAudioDropStats = BluetoothAudioDropStats()
+                                }
+                            } else if (dumpOut.isNotBlank()) {
                                 val parsedDrops = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
                                     dumpsysText = dumpOut,
                                     logcatText = "",
@@ -2819,7 +2839,11 @@ class TelemetryCollector(
             } else if (combinedSource.isNotBlank()) {
                 val parsed = WirelessTelemetryParsers.parseA2dpLogcatCodec(combinedSource, routeName, audioModeLabel)
                 synchronized(privilegedCacheLock) {
-                    if (!closed.get() && hasDumpPermission() && btDumpsysGeneration == generation) {
+                    if (!closed.get() &&
+                        hasDumpPermission() &&
+                        hasBluetoothConnectPermission() &&
+                        btDumpsysGeneration == generation
+                    ) {
                         cachedLogcatCodecKey = cacheKey
                         cachedLogcatCodecSnapshot = parsed
                     }
@@ -3298,7 +3322,7 @@ class TelemetryCollector(
             usbDumpsysDirty = true
             return
         }
-        if (closed.get() || usbDumpsysRefreshInFlight) return
+        if (closed.get() || usbDumpDenied || usbDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastUsbDumpsysSampleElapsedMs
         if (!usbDumpsysDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L) {
             return
@@ -3311,7 +3335,7 @@ class TelemetryCollector(
                 try {
                     var insidePortManager = false
                     var braceDepth = 0
-                    var usbDumpDenied = false
+                    var denied = false
                     val output = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "usb"),
                         maxLines = 3_500,
@@ -3322,7 +3346,7 @@ class TelemetryCollector(
                             if (line.contains("Permission Denial", ignoreCase = true) ||
                                 line.contains("Can't find service", ignoreCase = true)
                             ) {
-                                usbDumpDenied = true
+                                denied = true
                                 false
                             } else if (trimmed.startsWith("port_manager={")) {
                                 insidePortManager = true
@@ -3338,7 +3362,8 @@ class TelemetryCollector(
                             hasSpace && braceDepth > 0
                         }
                     }
-                    if (usbDumpDenied) {
+                    if (denied) {
+                        usbDumpDenied = true
                         synchronized(privilegedCacheLock) {
                             if (cachedUsbDumpsysText.isNotEmpty()) {
                                 cachedUsbDumpsysText = ""
