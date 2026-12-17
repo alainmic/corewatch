@@ -283,6 +283,8 @@ class TelemetryCollector(
     @Volatile
     private var usbTopologyDirty: Boolean = true
     @Volatile
+    private var usbDumpsysDirty: Boolean = true
+    @Volatile
     private var lastUsbSampleElapsedMs: Long = 0L
     @Volatile
     private var cachedUsbSnapshot: UsbPeripheralTelemetrySnapshot = UsbPeripheralTelemetrySnapshot()
@@ -447,6 +449,7 @@ class TelemetryCollector(
             cachedAudioDropStats = BluetoothAudioDropStats()
             cachedUsbDumpsysText = ""
             usbTopologyDirty = true
+            usbDumpsysDirty = true
             cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
             latestBeaconCountry80211d = null
             cachedWifiScanSnapshot = WifiScanTelemetrySnapshot()
@@ -582,6 +585,7 @@ class TelemetryCollector(
         lastUsbSampleElapsedMs = 0L
         lastUsbDumpsysSampleElapsedMs = 0L
         usbTopologyDirty = true
+        usbDumpsysDirty = true
     }
 
     fun invalidateBluetoothCaches() {
@@ -2400,9 +2404,7 @@ class TelemetryCollector(
             )
         }
 
-        if (bestBeaconCountry != null) {
-            latestBeaconCountry80211d = bestBeaconCountry
-        }
+        latestBeaconCountry80211d = bestBeaconCountry
 
         return WifiScanTelemetrySnapshot(
             hasScanLocationPermission = hasScanPerm,
@@ -3110,6 +3112,7 @@ class TelemetryCollector(
                 val rx = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
                         usbTopologyDirty = true
+                        usbDumpsysDirty = true
                     }
                 }
                 ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
@@ -3122,14 +3125,17 @@ class TelemetryCollector(
                     val listener = object : InputManager.InputDeviceListener {
                         override fun onInputDeviceAdded(deviceId: Int) {
                             usbTopologyDirty = true
+                            usbDumpsysDirty = true
                         }
 
                         override fun onInputDeviceRemoved(deviceId: Int) {
                             usbTopologyDirty = true
+                            usbDumpsysDirty = true
                         }
 
                         override fun onInputDeviceChanged(deviceId: Int) {
                             usbTopologyDirty = true
+                            usbDumpsysDirty = true
                         }
                     }
                     im.registerInputDeviceListener(listener, null)
@@ -3143,10 +3149,12 @@ class TelemetryCollector(
                     val cb = object : AudioDeviceCallback() {
                         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
                             usbTopologyDirty = true
+                            usbDumpsysDirty = true
                         }
 
                         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
                             usbTopologyDirty = true
+                            usbDumpsysDirty = true
                         }
                     }
                     audioMgr.registerAudioDeviceCallback(cb, null)
@@ -3242,14 +3250,16 @@ class TelemetryCollector(
                     usbTopologyDirty = true
                 }
             }
+            usbDumpsysDirty = true
             return
         }
         if (closed.get() || usbDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastUsbDumpsysSampleElapsedMs
-        if (!usbTopologyDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L) {
+        if (!usbDumpsysDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L) {
             return
         }
         usbDumpsysRefreshInFlight = true
+        usbDumpsysDirty = false
         lastUsbDumpsysSampleElapsedMs = nowElapsedMs
         runCatching {
             btStackExecutor.execute {
@@ -3535,7 +3545,9 @@ class TelemetryCollector(
                         }
                     }
                 }
-                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                // Both BluetoothA2dp actions are <protected-broadcast> sent by com.android.bluetooth (UID 1002),
+                // so RECEIVER_EXPORTED is required on Android 14+ while preventing third-party spoofing.
+                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_EXPORTED)
                 a2dpBroadcastReceiver = rx
             }
         }

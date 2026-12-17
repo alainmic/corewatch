@@ -369,15 +369,14 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
                 }
             }
         }
+    } else {
+        cw_close_metric_streamer_locked();
     }
     pthread_mutex_unlock(&g_msMutex);
 
     if (heartbeatOnly) {
         if (!ctxOk) {
             close(fd);
-            pthread_mutex_lock(&g_msMutex);
-            cw_close_metric_streamer_locked();
-            pthread_mutex_unlock(&g_msMutex);
             return NULL;
         }
         if (activeContexts > 0) {
