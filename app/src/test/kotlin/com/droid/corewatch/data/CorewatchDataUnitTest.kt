@@ -2498,7 +2498,25 @@ class CorewatchDataUnitTest {
         )
         assertTrue(beaconReport.contains("Region `Omitted` [`AP Beacon omitted`]"))
         assertTrue(beaconReport.contains("6G `Blocked(Reg)`"))
+        assertTrue(beaconReport.contains("HW Capable · Reg-Blocked"))
         assertFalse(beaconReport.contains("802.11d"))
         assertFalse(beaconReport.contains("`JP`"))
+        assertFalse(beaconReport.contains("Blocked in JP"))
+        assertFalse(Regex("\\bJP\\b").containsMatchIn(beaconReport))
+    }
+
+    @Test
+    fun sanitizeSsidDisplay_stripsC1LineSeparatorsAndBidiFormatChars() {
+        val (cleaned, isHidden) = WirelessTelemetryParsers.sanitizeSsidDisplay(
+            "\"Corp\u0085WiFi\u2028A\u2029\u202EB\u2066C\u007F\"",
+        )
+        assertEquals("CorpWiFiABC", cleaned)
+        assertFalse(isHidden)
+
+        val (controlOnly, controlHidden) = WirelessTelemetryParsers.sanitizeSsidDisplay(
+            "\u0085\u2028\u2029\u202E\u2066",
+        )
+        assertEquals("<Hidden SSID>", controlOnly)
+        assertTrue(controlHidden)
     }
 }

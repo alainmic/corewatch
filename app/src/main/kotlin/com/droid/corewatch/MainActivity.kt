@@ -290,6 +290,8 @@ class MainActivity : ComponentActivity() {
         runCatching {
             val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
             am?.appTasks?.firstOrNull()?.moveToFront()
+        }
+        runCatching {
             startActivity(
                 Intent(this, MainActivity::class.java).addFlags(
                     Intent.FLAG_ACTIVITY_NEW_TASK or

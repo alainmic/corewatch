@@ -3246,7 +3246,7 @@ class TelemetryCollector(
         }
         if (closed.get() || usbDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastUsbDumpsysSampleElapsedMs
-        if (!usbTopologyDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L && cachedUsbDumpsysText.isNotEmpty()) {
+        if (!usbTopologyDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L) {
             return
         }
         usbDumpsysRefreshInFlight = true
@@ -3535,7 +3535,7 @@ class TelemetryCollector(
                         }
                     }
                 }
-                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_EXPORTED)
+                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
                 a2dpBroadcastReceiver = rx
             }
         }

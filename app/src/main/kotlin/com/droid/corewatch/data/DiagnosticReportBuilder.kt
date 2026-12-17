@@ -311,7 +311,10 @@ object DiagnosticReportBuilder {
                     Locale.US,
                     "| **Wi-Fi Radio & RegDomain** | Max `%s` (`%s` · Max PHY `%s` · Region `%s` [`%s`] · %s)%s |",
                     SysfsParsers.sanitizeSensorName(wifiCap.maxGenerationLabel, "Unknown"),
-                    SysfsParsers.sanitizeSensorName(wifiCap.supportedBandsSummary, "Unknown"),
+                    SysfsParsers.sanitizeSensorName(
+                        wifiCap.formatSupportedBandsSummary(omitCountryCode = isBeaconDerivedRegion),
+                        "Unknown",
+                    ),
                     SysfsParsers.sanitizeSensorName(wifiCap.maxPhySpeedSummary, "N/A"),
                     reportCountryCode,
                     reportCountrySource,

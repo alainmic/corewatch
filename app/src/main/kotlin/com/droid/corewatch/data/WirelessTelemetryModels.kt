@@ -155,30 +155,32 @@ data class WifiRadioCapabilities(
             return if (gens.isEmpty()) "Unknown" else gens.joinToString(" · ")
         }
 
-    val supportedBandsSummary: String
-        get() {
-            val bands = ArrayList<String>(4)
-            if (supports24Ghz) bands += "2.4 GHz"
-            if (supports5Ghz) bands += "5 GHz"
-            if (supports6Ghz) {
-                bands += "6 GHz"
-            } else if (is6GhzHardwareCapable) {
-                val cc = countryCode.trim().uppercase(Locale.US)
-                val blockHint = when {
-                    sixGhzStatus == SixGhzSupportStatus.OS_CONFIG_DISABLED -> "HW Capable · Disabled by OS Config"
-                    cc.isNotEmpty() && cc != "UNKNOWN" -> "HW Capable · Blocked in $cc"
-                    else -> "HW Capable · Reg-Blocked"
-                }
-                bands += "6 GHz ($blockHint)"
+    fun formatSupportedBandsSummary(omitCountryCode: Boolean = false): String {
+        val bands = ArrayList<String>(4)
+        if (supports24Ghz) bands += "2.4 GHz"
+        if (supports5Ghz) bands += "5 GHz"
+        if (supports6Ghz) {
+            bands += "6 GHz"
+        } else if (is6GhzHardwareCapable) {
+            val cc = countryCode.trim().uppercase(Locale.US)
+            val blockHint = when {
+                sixGhzStatus == SixGhzSupportStatus.OS_CONFIG_DISABLED -> "HW Capable · Disabled by OS Config"
+                !omitCountryCode && cc.isNotEmpty() && cc != "UNKNOWN" -> "HW Capable · Blocked in $cc"
+                else -> "HW Capable · Reg-Blocked"
             }
-            if (supports60Ghz) bands += "60 GHz"
-            val tier = when {
-                supports24Ghz && supports5Ghz && supports6Ghz -> " (Tri-Band)"
-                supports24Ghz && supports5Ghz && !is6GhzHardwareCapable -> " (Dual-Band)"
-                else -> ""
-            }
-            return if (bands.isEmpty()) "Unknown" else bands.joinToString(" · ") + tier
+            bands += "6 GHz ($blockHint)"
         }
+        if (supports60Ghz) bands += "60 GHz"
+        val tier = when {
+            supports24Ghz && supports5Ghz && supports6Ghz -> " (Tri-Band)"
+            supports24Ghz && supports5Ghz && !is6GhzHardwareCapable -> " (Dual-Band)"
+            else -> ""
+        }
+        return if (bands.isEmpty()) "Unknown" else bands.joinToString(" · ") + tier
+    }
+
+    val supportedBandsSummary: String
+        get() = formatSupportedBandsSummary(omitCountryCode = false)
 
     val maxPhySpeedSummary: String
         get() = when {
@@ -933,7 +935,13 @@ object WirelessTelemetryParsers {
         val cleaned = buildString(text.length.coerceAtMost(32)) {
             for (ch in text) {
                 if (length >= 32) break
-                if (ch >= ' ' && ch != '\u007f') append(ch)
+                if (!Character.isISOControl(ch) &&
+                    ch != '\u2028' &&
+                    ch != '\u2029' &&
+                    Character.getType(ch) != Character.FORMAT.toInt()
+                ) {
+                    append(ch)
+                }
             }
         }.trim()
         return if (cleaned.isEmpty() || cleaned.equals("<unknown ssid>", ignoreCase = true)) {
