@@ -21,6 +21,7 @@ import com.droid.corewatch.data.WifiApBandFilter
 import com.droid.corewatch.data.WifiApSortOrder
 import com.droid.corewatch.service.CaffeineController
 import com.droid.corewatch.ui.theme.ThemeMode
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -121,7 +122,12 @@ data class CorewatchUiState(
     val history: TelemetryHistoryStats = TelemetryHistoryStats(),
 )
 
-class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
+class CorewatchViewModel internal constructor(
+    app: Application,
+    private val sampleDispatcher: CoroutineDispatcher,
+) : AndroidViewModel(app) {
+    constructor(app: Application) : this(app, Dispatchers.Default)
+
     private val collector = TelemetryCollector(app.applicationContext)
     private val cpuRing = FloatRingBuffer(60)
     private val gpuRing = FloatRingBuffer(60)
@@ -137,6 +143,8 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
     private var lastWindowNarrow: Boolean = false
     @Volatile
     private var testingSnapshotPinned: Boolean = false
+    @Volatile
+    private var cleared: Boolean = false
 
     private val _state = MutableStateFlow(CorewatchUiState())
     val state: StateFlow<CorewatchUiState> = _state.asStateFlow()
@@ -149,17 +157,22 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         CaffeineController.init(app.applicationContext)
-        sampleNow()
+        _state.update { it.copy(caffeineConfig = CaffeineController.config.value) }
         viewModelScope.launch {
             CaffeineController.config.collect { cfg ->
                 _state.update { it.copy(caffeineConfig = cfg) }
+            }
+        }
+        viewModelScope.launch(sampleDispatcher) {
+            if (!testingSnapshotPinned) {
+                sampleNow()
             }
         }
         viewModelScope.launch {
             while (isActive) {
                 delay(_state.value.samplingInterval.delayMs)
                 if (!_state.value.isPaused && !testingSnapshotPinned) {
-                    withContext(Dispatchers.Default) {
+                    withContext(sampleDispatcher) {
                         sampleNow()
                     }
                 }
@@ -167,11 +180,17 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun dispatchSampleNow() {
+        viewModelScope.launch(sampleDispatcher) { sampleNow() }
+    }
+
     @Synchronized
     fun sampleNow(nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
+        if (cleared) return
         val ctx = getApplication<Application>().applicationContext
         val cfg = CaffeineController.config.value
         val snap = collector.sample(cfg, nowElapsedMs)
+        if (cleared) return
         CaffeineController.syncWakeLock(ctx, snap.caffeineEvaluation.isActive)
 
         cpuRing.push(snap.avgCpuUtilizationFraction * 100f)
@@ -292,20 +311,23 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleCaffeineQuick() {
         val ctx = getApplication<Application>().applicationContext
-        CaffeineController.toggleQuick(ctx)
-        sampleNow()
+        val updated = CaffeineController.toggleQuick(ctx)
+        _state.update { it.copy(caffeineConfig = updated) }
+        dispatchSampleNow()
     }
 
     fun setCaffeineDuration(duration: CaffeineDuration) {
         val ctx = getApplication<Application>().applicationContext
         CaffeineController.setDuration(ctx, duration)
-        sampleNow()
+        _state.update { it.copy(caffeineConfig = CaffeineController.config.value) }
+        dispatchSampleNow()
     }
 
     fun setCaffeineAutoRules(autoOnAc: Boolean, autoOnExtDisplay: Boolean) {
         val ctx = getApplication<Application>().applicationContext
         CaffeineController.setAutoRules(ctx, autoOnAcCharging = autoOnAc, autoOnExternalDisplay = autoOnExtDisplay)
-        sampleNow()
+        _state.update { it.copy(caffeineConfig = CaffeineController.config.value) }
+        dispatchSampleNow()
     }
 
     fun cycleSamplingInterval() {
@@ -332,8 +354,14 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    @Synchronized
     fun resetSessionHistory() {
+        _state.update { it.copy(statusBanner = "Session min/max/average & 5-minute VRR/Jank counters reset") }
+        viewModelScope.launch(sampleDispatcher) { resetSessionHistoryLocked() }
+    }
+
+    @Synchronized
+    private fun resetSessionHistoryLocked() {
+        if (cleared) return
         cpuRing.clear()
         gpuRing.clear()
         npuRing.clear()
@@ -347,7 +375,6 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
         jankRing.clear()
         collector.resetWindowCounters()
         sampleNow()
-        _state.update { it.copy(statusBanner = "Session min/max/average & 5-minute VRR/Jank counters reset") }
     }
 
     fun copyTextToClipboard(label: String, text: String, bannerMessage: String) {
@@ -382,9 +409,12 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun triggerWifiScan() {
-        val (_, msg) = collector.triggerActiveWifiScan()
-        sampleNow()
-        _state.update { it.copy(statusBanner = msg) }
+        viewModelScope.launch(sampleDispatcher) {
+            if (cleared) return@launch
+            val (_, msg) = collector.triggerActiveWifiScan()
+            sampleNow()
+            _state.update { it.copy(statusBanner = msg) }
+        }
     }
 
     fun selectUsbNode(nodeId: String?) {
@@ -425,16 +455,24 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onPermissionsUpdated() {
-        collector.invalidateGraphicsStatsCache()
-        collector.invalidateWifiCaches()
-        collector.invalidateUsbCaches()
-        collector.invalidateBluetoothCaches()
-        sampleNow()
+        viewModelScope.launch(sampleDispatcher) {
+            if (cleared) return@launch
+            collector.invalidateGraphicsStatsCache()
+            collector.invalidateWifiCaches()
+            collector.invalidateUsbCaches()
+            collector.invalidateBluetoothCaches()
+            sampleNow()
+        }
     }
 
     override fun onCleared() {
-        collector.close()
+        cleared = true
         super.onCleared()
+        collector.close()
+    }
+
+    internal fun clearForTesting() {
+        onCleared()
     }
 
     internal fun setSnapshotForTesting(snapshot: SystemTelemetrySnapshot) {

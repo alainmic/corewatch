@@ -4,11 +4,17 @@
 package com.droid.corewatch.service
 
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.display.DisplayManager
+import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
+import android.view.Display
 import androidx.core.content.edit
 import com.droid.corewatch.data.CaffeineConfig
 import com.droid.corewatch.data.CaffeineDuration
+import com.droid.corewatch.data.CaffeineEvaluation
 import com.droid.corewatch.data.CaffeinePolicy
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -37,6 +43,8 @@ object CaffeineController {
         val hash = System.identityHashCode(appCtx)
         if (initializedAppHashCode == hash && hash != 0) return
         initializedAppHashCode = hash
+        wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
+        wakeLock = null
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _config.value = CaffeineConfig(
             duration = CaffeineDuration.Off,
@@ -78,6 +86,44 @@ object CaffeineController {
             putBoolean(KEY_AUTO_EXT_DISPLAY, autoOnExternalDisplay)
         }
     }
+
+    /** Evaluates [CaffeinePolicy] against current battery, charging, and external display state. */
+    fun evaluateCurrent(
+        context: Context,
+        config: CaffeineConfig = _config.value,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+    ): CaffeineEvaluation {
+        val appCtx = context.applicationContext
+        val sticky: Intent? = runCatching {
+            appCtx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val bm = appCtx.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.takeIf { it > 0 } ?: 100
+        val batteryPercent = if (level >= 0) {
+            ((level * 100f) / scale).toInt()
+        } else {
+            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 } ?: 85
+        }
+        val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+            ?: BatteryManager.BATTERY_STATUS_UNKNOWN
+        val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 1
+        val isPluggedIn = plugged != 0
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || isPluggedIn
+        val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val externalDisplayCount = runCatching {
+            dm?.displays?.count { it.displayId != Display.DEFAULT_DISPLAY } ?: 0
+        }.getOrDefault(0)
+        return CaffeinePolicy.evaluate(
+            config = config,
+            batteryPercent = batteryPercent,
+            isCharging = isCharging,
+            externalDisplayCount = externalDisplayCount,
+            nowElapsedMs = nowElapsedMs,
+        )
+    }
+
+    internal fun isWakeLockHeldForTesting(): Boolean = synchronized(this) { wakeLock?.isHeld == true }
 
     /** Synchronizes the system partial wake lock with the evaluated [shouldKeepAwake] state. */
     @Synchronized

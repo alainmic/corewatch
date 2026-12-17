@@ -586,7 +586,7 @@ data class BluetoothAudioCodecSnapshot(
  * across A2DP (Media), HFP / SCO (Hands-Free Voice), and LE Audio (CIS / BIS Isochronous).
  */
 data class BluetoothAudioDropStats(
-    val sourceLabel: String = "STANDARD API (GRANT DUMP/LOGS FOR STACK COUNTERS)",
+    val sourceLabel: String = "STANDARD API (GRANT DUMP FOR STACK COUNTERS)",
     val hasStackCounters: Boolean = false,
     // A2DP (Advanced Audio Distribution Profile)
     val a2dpExpectedFrames: Long = 0L,
@@ -1667,8 +1667,7 @@ object WirelessTelemetryParsers {
 
     /**
      * Parses A2DP, HFP/SCO, and LE Audio frame/packet drop and underflow counters from
-     * `dumpsys bluetooth_manager` (when `DUMP` permission is granted) and/or `logcat`
-     * (when `READ_LOGS` permission is granted).
+     * `dumpsys bluetooth_manager` (when `DUMP` permission is granted).
      */
     fun parseBluetoothAudioDropStats(
         dumpsysText: String,
@@ -1897,7 +1896,7 @@ object WirelessTelemetryParsers {
         val sourceLabel = when {
             hasDumpsys -> "BT STACK DUMPSYS (LIVE)"
             hasLogcat -> "BT LOGCAT MONITOR"
-            else -> "STANDARD API (GRANT DUMP/LOGS FOR STACK COUNTERS)"
+            else -> "STANDARD API (GRANT DUMP FOR STACK COUNTERS)"
         }
 
         return BluetoothAudioDropStats(

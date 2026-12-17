@@ -2226,4 +2226,62 @@ class CorewatchDataUnitTest {
         assertTrue(AccelIoctlBridge.isAllowedDrmOrAccelPath("/dev/accel0"))
         assertFalse(AccelIoctlBridge.isAllowedDrmOrAccelPath("/dev/null"))
     }
+
+    @Test
+    fun readBoundedUtf8HandlesChunkedMultiPageStreamsAndEnforcesCap() {
+        val padding = "nr_free_pages 50000\n".repeat(450) // ~9,000 bytes (> 4 KiB seq_file page)
+        val payload = (padding + "oom_kill 7\n").toByteArray(Charsets.UTF_8)
+        assertTrue(payload.size > 8_192)
+
+        val chunkedStream = object : java.io.InputStream() {
+            private var pos = 0
+
+            override fun read(): Int = if (pos < payload.size) payload[pos++].toInt() and 0xff else -1
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= payload.size) return -1
+                val count = minOf(len, 1_024, payload.size - pos)
+                System.arraycopy(payload, pos, b, off, count)
+                pos += count
+                return count
+            }
+        }
+
+        val full = TelemetryCollector.readBoundedUtf8(chunkedStream, maxBytes = 64 * 1024)
+        assertNotNull(full)
+        assertEquals(7L, SysfsParsers.parseVmstatOomKills(full!!))
+
+        val capped = TelemetryCollector.readBoundedUtf8(java.io.ByteArrayInputStream(payload), maxBytes = 256)
+        assertNotNull(capped)
+        assertTrue(capped!!.length <= 256)
+
+        assertNull(TelemetryCollector.readBoundedUtf8(java.io.ByteArrayInputStream(ByteArray(0)), maxBytes = 256))
+        assertNull(TelemetryCollector.readBoundedUtf8(java.io.ByteArrayInputStream(payload), maxBytes = 0))
+    }
+
+    @Test
+    fun readBoundedLineCapsOversizedLinesAndPreservesSubsequentLines() {
+        val hugeLine = "A".repeat(40_000)
+        val text = "$hugeLine\r\nsecond line\nthird line"
+        val reader = java.io.BufferedReader(java.io.StringReader(text))
+
+        val first = TelemetryCollector.readBoundedLine(reader, maxLineChars = 16_384)
+        assertNotNull(first)
+        assertEquals(16_384, first!!.length)
+        assertEquals("second line", TelemetryCollector.readBoundedLine(reader, maxLineChars = 16_384))
+        assertEquals("third line", TelemetryCollector.readBoundedLine(reader, maxLineChars = 16_384))
+        assertNull(TelemetryCollector.readBoundedLine(reader, maxLineChars = 16_384))
+
+        val stoppedReader = java.io.BufferedReader(java.io.StringReader("ignored\n"))
+        assertNull(TelemetryCollector.readBoundedLine(stoppedReader, maxLineChars = 128, shouldStop = { true }))
+
+        assertEquals(
+            "STANDARD API (GRANT DUMP FOR STACK COUNTERS)",
+            BluetoothAudioDropStats().sourceLabel,
+        )
+        assertEquals(
+            "STANDARD API (GRANT DUMP FOR STACK COUNTERS)",
+            WirelessTelemetryParsers.parseBluetoothAudioDropStats("", "").sourceLabel,
+        )
+    }
 }

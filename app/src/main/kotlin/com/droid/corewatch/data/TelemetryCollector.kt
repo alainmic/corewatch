@@ -47,8 +47,10 @@ import android.telephony.TelephonyManager
 import android.util.DisplayMetrics
 import android.view.InputDevice
 import androidx.core.content.ContextCompat
+import java.io.BufferedReader
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.net.Inet4Address
@@ -343,6 +345,15 @@ class TelemetryCollector(
         graphicsStatsExecutor.shutdownNow()
         systemDumpExecutor.shutdownNow()
         processWatchdog.shutdownNow()
+        cachedBtDumpsysText = ""
+        cachedLogcatCodecKey = ""
+        cachedLogcatCodecSnapshot = null
+        cachedAudioDropStats = BluetoothAudioDropStats()
+        cachedUsbDumpsysText = ""
+        cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+        cachedThermalServiceSensors = emptyList()
+        cachedExitInfoDumpText = ""
+        cachedExitInfoDumpValid = false
     }
 
     private fun appendBoundedLine(sb: StringBuilder, line: String, maxChars: Int): Boolean {
@@ -402,12 +413,13 @@ class TelemetryCollector(
             return ""
         }
         var stoppedEarly = false
+        val perLineCap = minOf(maxChars, 16_384).coerceAtLeast(1)
         return try {
             val sb = StringBuilder(minOf(maxChars, 16_384))
             proc.inputStream.bufferedReader().use { reader ->
                 var linesRead = 0
                 while (linesRead < maxLines && sb.length < maxChars && !closed.get()) {
-                    val line = reader.readLine() ?: break
+                    val line = readBoundedLine(reader, perLineCap) { closed.get() } ?: break
                     linesRead++
                     if (!onLine(line, sb)) {
                         stoppedEarly = true
@@ -780,7 +792,7 @@ class TelemetryCollector(
                         thermalDumpDenied = true
                     } else {
                         val parsed = SysfsParsers.parseThermalServiceDump(output)
-                        if (parsed.isNotEmpty()) {
+                        if (!closed.get() && parsed.isNotEmpty()) {
                             cachedThermalServiceSensors = parsed
                         }
                     }
@@ -814,7 +826,8 @@ class TelemetryCollector(
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
             (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn)
         val voltage = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 11_800)?.takeIf { it > 0 } ?: 11_800
-        val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 310)?.takeIf { it > 0 } ?: 310
+        val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
+            ?.takeIf { it in -400..1500 && it != 0 } ?: 310
         val cycles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             sticky?.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, 0)?.coerceAtLeast(0) ?: 0
         } else {
@@ -987,8 +1000,11 @@ class TelemetryCollector(
                         output.contains("Permission Denial", ignoreCase = true)
                     ) {
                         exitInfoDumpDenied = true
-                    } else if (output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
-                        output.contains("ApplicationExitInfo #", ignoreCase = true)
+                    } else if (
+                        !closed.get() && (
+                            output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
+                                output.contains("ApplicationExitInfo #", ignoreCase = true)
+                            )
                     ) {
                         cachedExitInfoDumpText = output
                         cachedExitInfoDumpValid = true
@@ -1276,7 +1292,11 @@ class TelemetryCollector(
         }
         val mtu = when {
             lpMtu > 0 -> lpMtu
-            isConnected && cleanIface.isNotEmpty() && !cleanIface.equals("None", ignoreCase = true) -> {
+            isConnected &&
+                cleanIface.isNotEmpty() &&
+                !cleanIface.startsWith('.') &&
+                !cleanIface.contains("..") &&
+                !cleanIface.equals("None", ignoreCase = true) -> {
                 readSmallFile(File(netSysfsRoot, "$cleanIface/mtu"))
                     ?.toIntOrNull()
                     ?.takeIf { it in 68..65_535 }
@@ -1621,7 +1641,11 @@ class TelemetryCollector(
     private fun scheduleWifiCountryDumpsysIfPermitted(nowElapsedMs: Long) {
         if (closed.get()) return
         val hasDump = ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
-        if (!hasDump || wifiDumpsysRefreshInFlight) return
+        if (!hasDump) {
+            cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+            return
+        }
+        if (wifiDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastWifiDumpsysSampleElapsedMs
         if (lastWifiDumpsysSampleElapsedMs != 0L && dt in 0L until 15_000L) return
         wifiDumpsysRefreshInFlight = true
@@ -1629,8 +1653,6 @@ class TelemetryCollector(
         runCatching {
             btStackExecutor.execute {
                 try {
-                    var sawDriverCountry = false
-                    var sawWifi6GhzRes = false
                     val filtered = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "wifi"),
                         maxLines = 30_000,
@@ -1642,19 +1664,18 @@ class TelemetryCollector(
                             line.contains("config_wifiSoftap6ghzSupported", ignoreCase = true)
                         val matchDriver = line.contains("iwlwifi", ignoreCase = true)
                         if (matchCountry || match6gChan || match6gRes || matchDriver) {
-                            val hasSpace = appendBoundedLine(sb, line, 16_384)
-                            if (line.contains("mDriverCountryCode:")) sawDriverCountry = true
-                            if (line.contains("config_wifi6ghzSupport", ignoreCase = true)) sawWifi6GhzRes = true
-                            hasSpace && !(sawDriverCountry && sawWifi6GhzRes)
+                            appendBoundedLine(sb, line, 16_384)
                         } else {
                             true
                         }
                     }
                     val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(filtered)
-                    if (parsed.countryAndSource != null ||
-                        parsed.driver6GhzChannelListSeen ||
-                        parsed.wifiResConfig6GhzSta != null ||
-                        parsed.wifiResConfig6GhzSoftAp != null
+                    if (!closed.get() && (
+                        parsed.countryAndSource != null ||
+                            parsed.driver6GhzChannelListSeen ||
+                            parsed.wifiResConfig6GhzSta != null ||
+                            parsed.wifiResConfig6GhzSoftAp != null
+                        )
                     ) {
                         val prev = cachedDumpsysWifiMeta
                         cachedDumpsysWifiMeta = parsed
@@ -2270,6 +2291,17 @@ class TelemetryCollector(
 
     @Suppress("MissingPermission")
     private fun readBluetooth(nowElapsedMs: Long): BluetoothTelemetrySnapshot {
+        val hasDumpPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.DUMP,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasDumpPerm) {
+            cachedBtDumpsysText = ""
+            cachedLogcatCodecKey = ""
+            cachedLogcatCodecSnapshot = null
+            cachedAudioDropStats = BluetoothAudioDropStats()
+        }
+
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val btMgr = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter: BluetoothAdapter? = btMgr?.adapter
@@ -2569,10 +2601,6 @@ class TelemetryCollector(
         // Refresh stack-level A2DP / HFP / LE Audio frame drop & underflow counters asynchronously off the UI thread
         val isScoOn = isVoiceMode && scoOutput != null
         val isLeAudioActive = bleOutput != null && (btOutput == bleOutput)
-        val hasDumpPerm = ContextCompat.checkSelfPermission(
-            context,
-            "android.permission.DUMP",
-        ) == PackageManager.PERMISSION_GRANTED
 
         if (hasDumpPerm) {
             val elapsedSinceLast = nowElapsedMs - lastBtStackSampleElapsedMs
@@ -2589,13 +2617,15 @@ class TelemetryCollector(
                                     maxChars = 2_097_152,
                                 )
                             }.getOrDefault("")
-                            cachedBtDumpsysText = dumpOut
-                            cachedAudioDropStats = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
-                                dumpsysText = dumpOut,
-                                logcatText = "",
-                                isScoOn = isScoOn,
-                                isLeAudioActive = isLeAudioActive,
-                            )
+                            if (!closed.get() && dumpOut.isNotBlank()) {
+                                cachedBtDumpsysText = dumpOut
+                                cachedAudioDropStats = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
+                                    dumpsysText = dumpOut,
+                                    logcatText = "",
+                                    isScoOn = isScoOn,
+                                    isLeAudioActive = isLeAudioActive,
+                                )
+                            }
                         } finally {
                             btStackRefreshInFlight = false
                         }
@@ -2605,11 +2635,14 @@ class TelemetryCollector(
                 }
             }
         } else {
+            cachedBtDumpsysText = ""
+            cachedLogcatCodecKey = ""
+            cachedLogcatCodecSnapshot = null
             cachedAudioDropStats = BluetoothAudioDropStats()
         }
 
         // Fallback: if A2DP is active and getCodecStatus is gated by BLUETOOTH_PRIVILEGED, inspect dumpsys output
-        if (btOutput?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && codecName == "A2DP Audio Stream") {
+        if (hasDumpPerm && btOutput?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && codecName == "A2DP Audio Stream") {
             val combinedSource = cachedBtDumpsysText
             val cacheKey = "$routeName|$audioModeLabel|${combinedSource.length}"
             val logCodec = if (cacheKey == cachedLogcatCodecKey && cachedLogcatCodecSnapshot != null) {
@@ -3074,7 +3107,7 @@ class TelemetryCollector(
                 try {
                     var insidePortManager = false
                     var braceDepth = 0
-                    cachedUsbDumpsysText = runBoundedCommandLines(
+                    val output = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "usb"),
                         maxLines = 3_500,
                         maxChars = 131_072,
@@ -3094,6 +3127,9 @@ class TelemetryCollector(
                             braceDepth += line.count { it == '{' } - line.count { it == '}' }
                             hasSpace && braceDepth > 0
                         }
+                    }
+                    if (!closed.get() && output.isNotBlank()) {
+                        cachedUsbDumpsysText = output
                     }
                 } catch (_: Throwable) {
                     // Ignore process sandbox failures
@@ -3446,11 +3482,7 @@ class TelemetryCollector(
         if (pathKey in unreadablePaths) return null
         fileOpenObserverForTesting?.invoke(pathKey)
         return try {
-            Files.newInputStream(file.toPath()).use { input ->
-                val buf = ByteArray(maxBytes)
-                val n = input.read(buf)
-                if (n <= 0) null else String(buf, 0, n, Charsets.UTF_8).trim()
-            }
+            Files.newInputStream(file.toPath()).use { input -> readBoundedUtf8(input, maxBytes) }
         } catch (t: Throwable) {
             if (isPermissionFailure(t)) {
                 unreadablePaths += pathKey
@@ -3523,6 +3555,50 @@ class TelemetryCollector(
                 root is NoSuchMethodException ||
                 root is LinkageError ||
                 (root is SecurityException && root.message?.contains("hidden", ignoreCase = true) == true)
+        }
+
+        internal fun readBoundedUtf8(input: InputStream, maxBytes: Int): String? {
+            if (maxBytes <= 0) return null
+            val buf = ByteArray(maxBytes)
+            var total = 0
+            while (total < maxBytes) {
+                val n = input.read(buf, total, maxBytes - total)
+                if (n <= 0) break
+                total += n
+            }
+            return if (total <= 0) null else String(buf, 0, total, Charsets.UTF_8).trim()
+        }
+
+        internal fun readBoundedLine(
+            reader: BufferedReader,
+            maxLineChars: Int,
+            shouldStop: () -> Boolean = { false },
+        ): String? {
+            if (maxLineChars <= 0) return null
+            val sb = StringBuilder(minOf(maxLineChars, 256))
+            var sawAnyChar = false
+            while (!shouldStop()) {
+                val ch = reader.read()
+                if (ch == -1) {
+                    return if (sawAnyChar) sb.toString() else null
+                }
+                sawAnyChar = true
+                if (ch == '\n'.code) {
+                    return sb.toString()
+                }
+                if (ch == '\r'.code) {
+                    reader.mark(1)
+                    val next = reader.read()
+                    if (next != -1 && next != '\n'.code) {
+                        reader.reset()
+                    }
+                    return sb.toString()
+                }
+                if (sb.length < maxLineChars) {
+                    sb.append(ch.toChar())
+                }
+            }
+            return null
         }
 
         internal fun isPermissionFailure(t: Throwable): Boolean {

@@ -3049,7 +3049,7 @@ private fun BluetoothTab(
                                     selected = false,
                                     onClick = {
                                         runCatching {
-                                            val act = viewCtx as? android.app.Activity
+                                            val act = findActivity(viewCtx)
                                             if (act != null && Build.VERSION.SDK_INT >= 31) {
                                                 act.requestPermissions(arrayOf(android.Manifest.permission.BLUETOOTH_CONNECT), 1001)
                                             }
@@ -3697,7 +3697,7 @@ private fun WifiRadioRegulatoryCard(
                                 onRequestNearbyWifiPermission()
                             } else {
                                 runCatching {
-                                    val act = viewCtx as? android.app.Activity
+                                    val act = findActivity(viewCtx)
                                     act?.requestPermissions(arrayOf(android.Manifest.permission.NEARBY_WIFI_DEVICES), 1003)
                                 }
                             }
@@ -3943,7 +3943,7 @@ private fun SurroundingWifiApsCard(
                                         onRequestWifiScanPermission()
                                     } else {
                                         runCatching {
-                                            val act = viewCtx as? android.app.Activity
+                                            val act = findActivity(viewCtx)
                                             act?.requestPermissions(
                                                 arrayOf(
                                                     android.Manifest.permission.ACCESS_FINE_LOCATION,
@@ -5607,6 +5607,17 @@ private fun thermalColor(level: ThermalLevel): Color {
         ThermalLevel.LIGHT, ThermalLevel.MODERATE -> cs.tertiary
         else -> cs.error
     }
+}
+
+private fun findActivity(context: android.content.Context?): android.app.Activity? {
+    var current = context
+    while (current is android.content.ContextWrapper) {
+        if (current is android.app.Activity) return current
+        val base = current.baseContext
+        if (base === current) return null
+        current = base
+    }
+    return current as? android.app.Activity
 }
 
 private fun formatTemp(celsius: Float, useFahrenheit: Boolean): String =

@@ -100,7 +100,7 @@ object CaffeinePolicy {
         )
     }
 
-    /** Cycles between Off -> Indefinite -> 30m -> 1h -> Off for quick caption-bar/tile toggles. */
+    /** Toggles between Off and Indefinite for quick caption-bar/tile controls. */
     fun toggleQuick(current: CaffeineConfig, nowElapsedMs: Long): CaffeineConfig =
         if (current.duration == CaffeineDuration.Off) {
             current.copy(duration = CaffeineDuration.Indefinite, activatedAtElapsedMs = nowElapsedMs)

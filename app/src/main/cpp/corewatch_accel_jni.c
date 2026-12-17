@@ -140,6 +140,16 @@ static int cw_query_drm_version_fd(
     return 1;
 }
 
+static void cw_scrub_ascii_field(char *s) {
+    if (s == NULL) return;
+    for (char *p = s; *p != '\0'; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < 0x20 || ch >= 0x7f || ch == '|') {
+            *p = '_';
+        }
+    }
+}
+
 static int cw_is_intel_vpu_fd(int fd) {
     char name[64];
     char desc[128];
@@ -174,6 +184,9 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
     if (!ok) {
         return NULL;
     }
+
+    cw_scrub_ascii_field(name);
+    cw_scrub_ascii_field(desc);
 
     char formatted[256];
     snprintf(

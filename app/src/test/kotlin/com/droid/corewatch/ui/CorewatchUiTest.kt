@@ -46,8 +46,13 @@ import com.droid.corewatch.service.CaffeineController
 import com.droid.corewatch.service.CaffeineTileService
 import com.droid.corewatch.ui.theme.CorewatchTheme
 import com.droid.corewatch.ui.theme.ThemeMode
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -64,10 +69,29 @@ class CorewatchUiTest {
     @get:Rule
     val composeRule = createComposeRule()
 
+    private val trackedViewModels = ArrayList<CorewatchViewModel>()
+    private val trackedCollectors = ArrayList<com.droid.corewatch.data.TelemetryCollector>()
+
+    private fun createViewModel(
+        app: Application,
+        dispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+    ): CorewatchViewModel = CorewatchViewModel(app, dispatcher).also { trackedViewModels += it }
+
+    private fun <T : com.droid.corewatch.data.TelemetryCollector> trackCollector(collector: T): T =
+        collector.also { trackedCollectors += it }
+
+    @After
+    fun tearDown() {
+        trackedViewModels.forEach { it.clearForTesting() }
+        trackedViewModels.clear()
+        trackedCollectors.forEach { it.close() }
+        trackedCollectors.clear()
+    }
+
     @Test
     fun workbenchTabsAndMiniHudAndCaffeineAndDiagnosticCopyWorkEndToEnd() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
 
         composeRule.setContent {
             CorewatchTheme(dark = true) {
@@ -263,7 +287,7 @@ class CorewatchUiTest {
     @Test
     fun titleBarTabsRemainUnclippedAndClickableAcrossMediumAndSplitCaptionWidths() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         var simulatedWidth = androidx.compose.runtime.mutableStateOf(758.dp)
         val desktopCap = CaptionMetrics(height = 44.dp, start = 80.dp, end = 197.dp)
 
@@ -320,7 +344,7 @@ class CorewatchUiTest {
     @Test
     fun temperatureUnitsThemeCyclePauseResumeResetAndDisplayBottleneckWarningRenderCorrectly() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
 
         val customDisplays = listOf(
             DisplayAuditor.auditDisplay(
@@ -429,7 +453,7 @@ class CorewatchUiTest {
     @Test
     fun keyboardShortcutsNavigateTabsToggleModesAndCopySnapshot() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
 
         composeRule.setContent {
             CorewatchTheme(dark = true) {
@@ -550,7 +574,7 @@ class CorewatchUiTest {
     @Test
     fun narrowWindowAutoSwitchesToMiniHudAndExpandButtonExitsImmediately() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         var simulatedWidth = androidx.compose.runtime.mutableStateOf(380.dp)
 
         composeRule.setContent {
@@ -785,15 +809,17 @@ class CorewatchUiTest {
             shadowCm.setNetworkCapabilities(wifiNet, wifiCaps)
             shadowCm.setLinkProperties(wifiNet, wifiLp)
 
-            val populatedCollector = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                cpuSysfsRoot = cpuRoot,
-                thermalSysfsRoot = thermalRoot,
-                hwmonSysfsRoot = hwmonRoot,
-                procMemInfoFile = memInfo,
-                drmSysfsRoot = drmRoot,
-                accelSysfsRoot = accelRoot,
-                usbSysfsRoot = usbRoot,
+            val populatedCollector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    cpuSysfsRoot = cpuRoot,
+                    thermalSysfsRoot = thermalRoot,
+                    hwmonSysfsRoot = hwmonRoot,
+                    procMemInfoFile = memInfo,
+                    drmSysfsRoot = drmRoot,
+                    accelSysfsRoot = accelRoot,
+                    usbSysfsRoot = usbRoot,
+                ),
             )
             val snap1 = populatedCollector.sample(CaffeineConfig(), nowElapsedMs = 1_000L)
             // Advance 1,000 ms (1,000,000 us): cpu0 sleeps 940,000 us (6% active), cpu1 sleeps 950,000 us (5% active)
@@ -824,13 +850,15 @@ class CorewatchUiTest {
             com.droid.corewatch.data.AccelIoctlBridge.testDrmVersionProvider = null
             com.droid.corewatch.data.AccelIoctlBridge.testIvpuParamsProvider = null
             val missingDir = java.io.File(tempRoot, "nonexistent")
-            val fallbackCollector = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                cpuSysfsRoot = missingDir,
-                thermalSysfsRoot = missingDir,
-                hwmonSysfsRoot = missingDir,
-                procMemInfoFile = java.io.File(missingDir, "meminfo"),
-                accelSysfsRoot = missingDir,
+            val fallbackCollector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    cpuSysfsRoot = missingDir,
+                    thermalSysfsRoot = missingDir,
+                    hwmonSysfsRoot = missingDir,
+                    procMemInfoFile = java.io.File(missingDir, "meminfo"),
+                    accelSysfsRoot = missingDir,
+                ),
             )
             val fallbackSnap = fallbackCollector.sample(CaffeineConfig(), nowElapsedMs = 3_000L)
             assertTrue(fallbackSnap.cpuCores.isNotEmpty())
@@ -848,7 +876,7 @@ class CorewatchUiTest {
     @Test
     fun retailUngrantedPermissionsShowActionableFallbacksAndLivePromoteWhenGranted() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         var overlayRequestedCount = 0
 
         composeRule.setContent {
@@ -980,7 +1008,7 @@ class CorewatchUiTest {
     @Test
     fun wifiRegulatoryCapabilitiesAndSurroundingApScannerRenderFilterSortMaskAndCollect() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         var scanPermRequests = 0
         var locSettingsOpens = 0
 
@@ -1286,7 +1314,7 @@ class CorewatchUiTest {
     @Config(qualifiers = "w1280dp-h900dp")
     fun usbPeripheralsTabMasterDetailTreeFiltersWarningsAndCrossTabJumpsWorkEndToEnd() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
 
         val usbNodes = listOf(
             com.droid.corewatch.data.UsbTopologyNode(
@@ -1639,7 +1667,7 @@ class CorewatchUiTest {
     @Config(qualifiers = "w560dp-h800dp")
     fun usbPeripheralsTabCompactStackedLayoutSearchSpacebarGuardAndEmptyStateWork() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         composeRule.setContent {
             CorewatchTheme(dark = false) {
                 CorewatchAppRoot(vm = vm)
@@ -1719,7 +1747,7 @@ class CorewatchUiTest {
     @Test
     fun displaysTabZerosMetricsAndShowsCopyAdbButtonWhenDumpLocked() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         vm.setSnapshotForTesting(
             SystemTelemetrySnapshot(
                 frameJank = com.droid.corewatch.data.FrameJankSnapshot(
@@ -1752,7 +1780,7 @@ class CorewatchUiTest {
     @Test
     fun displaysTabRendersSystemWideGraphicsStatsAndLockedAdbHelper() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
 
         // 1. Locked state (hasDumpPermission = false): SYSTEM-WIDE (LOCKED) + zeroed metrics + Copy ADB Command chip
         val lockedSnap = SystemTelemetrySnapshot(
@@ -1821,7 +1849,7 @@ class CorewatchUiTest {
                 override fun getApplicationContext(): android.content.Context = this
             }
             com.droid.corewatch.data.AccelIoctlBridge.testDrmConnectorsProvider = { "eDP-1|1|1|10|300x190" }
-            val nullSvcCollector = com.droid.corewatch.data.TelemetryCollector(context = nullServicesCtx)
+            val nullSvcCollector = trackCollector(com.droid.corewatch.data.TelemetryCollector(context = nullServicesCtx))
             val nullSvcSnap = nullSvcCollector.sample(CaffeineConfig(), nowElapsedMs = 1_000L)
             assertEquals("No Adapter", nullSvcSnap.bluetooth.connectionStateLabel)
             assertEquals(1, nullSvcSnap.displays.size)
@@ -2068,12 +2096,14 @@ class CorewatchUiTest {
 
             // 5. Exercise BLUETOOTH_CONNECT denied (adapter enabled & disabled), then granted with A2DP logcat codec fallback
             shadowApp.denyPermissions(android.Manifest.permission.BLUETOOTH_CONNECT)
-            val collectorI915 = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                drmSysfsRoot = drmI915,
-                accelSysfsRoot = accelRoot,
-                procPsiMemoryFile = psiFile,
-                usbSysfsRoot = usbRoot,
+            val collectorI915 = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    drmSysfsRoot = drmI915,
+                    accelSysfsRoot = accelRoot,
+                    procPsiMemoryFile = psiFile,
+                    usbSysfsRoot = usbRoot,
+                ),
             )
             val deniedBtOn = collectorI915.sample(CaffeineConfig(), nowElapsedMs = 1_000L)
             assertEquals("On (Grant Permission)", deniedBtOn.bluetooth.connectionStateLabel)
@@ -2153,11 +2183,13 @@ class CorewatchUiTest {
             assertEquals("LDAC", grantedSnap2.bluetooth.audioCodec.activeCodecName)
 
             // Cycle AudioManager modes and output devices (SCO, BLE, HDMI, Wired) +Xe GPU throttle reasons
-            val collectorXe = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                drmSysfsRoot = drmXe,
-                accelSysfsRoot = accelRoot,
-                usbSysfsRoot = usbRoot,
+            val collectorXe = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    drmSysfsRoot = drmXe,
+                    accelSysfsRoot = accelRoot,
+                    usbSysfsRoot = usbRoot,
+                ),
             )
             audioMgr.mode = android.media.AudioManager.MODE_IN_COMMUNICATION
             shadowAudio.setOutputDevices(listOf(scoOut))
@@ -2329,7 +2361,10 @@ class CorewatchUiTest {
             shadowCm.setLinkProperties(ethNet, ethLp)
 
             // 4. Setup Bluetooth A2DP proxy test double to verify Issue #7 (empty connectedDevices + SecurityException caching)
-            shadowApp.grantPermissions(android.Manifest.permission.BLUETOOTH_CONNECT)
+            shadowApp.grantPermissions(
+                android.Manifest.permission.BLUETOOTH_CONNECT,
+                android.Manifest.permission.DUMP,
+            )
             val btMgr = app.getSystemService(android.bluetooth.BluetoothManager::class.java)
             org.robolectric.Shadows.shadowOf(btMgr.adapter).setEnabled(true)
             val audioMgr = app.getSystemService(android.media.AudioManager::class.java)
@@ -2363,17 +2398,20 @@ class CorewatchUiTest {
             }
 
             val openCounts = HashMap<String, Int>()
-            val collector = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                drmSysfsRoot = drmRoot,
-                accelSysfsRoot = accelRoot,
-                netSysfsRoot = netRoot,
-            ).also { c ->
-                c.fileOpenObserverForTesting = { p -> openCounts[p] = (openCounts[p] ?: 0) + 1 }
-                c.displayVsyncRateExtractor = { null }
-                c.displayArrSupportExtractor = { null }
-                c.testA2dpProxyAdapter = fakeA2dpAdapter
-            }
+            val collector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    drmSysfsRoot = drmRoot,
+                    accelSysfsRoot = accelRoot,
+                    netSysfsRoot = netRoot,
+                ).also { c ->
+                    c.fileOpenObserverForTesting = { p -> openCounts[p] = (openCounts[p] ?: 0) + 1 }
+                    c.displayVsyncRateExtractor = { null }
+                    c.displayArrSupportExtractor = { null }
+                    c.testA2dpProxyAdapter = fakeA2dpAdapter
+                },
+            )
+            org.robolectric.util.ReflectionHelpers.setField(collector, "btStackRefreshInFlight", true)
             org.robolectric.util.ReflectionHelpers.setField(
                 collector,
                 "cachedBtDumpsysText",
@@ -2444,7 +2482,7 @@ class CorewatchUiTest {
             assertEquals("AAC", btAllowed2.bluetooth.audioCodec.activeCodecName)
 
             // 5. Render s4 in Compose Workbench + Mini-HUD + Display + Network tabs and verify all new UI hints!
-            val vm = CorewatchViewModel(app)
+            val vm = createViewModel(app)
             vm.setSnapshotForTesting(s4)
             composeRule.setContent {
                 CorewatchTheme(dark = true) {
@@ -2492,10 +2530,12 @@ class CorewatchUiTest {
             com.droid.corewatch.data.AccelIoctlBridge.testIvpuParamsProvider = { _, _ ->
                 longArrayOf(0xB03EL, 0L, 2_000_000_000L, 64L, 0x0003000AL, 50L, 3L, npuActiveCtx, npuDpuRaw, npuNceRaw, 1L)
             }
-            val liveCollector = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                drmSysfsRoot = drmRoot,
-                accelSysfsRoot = accelRoot,
+            val liveCollector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    drmSysfsRoot = drmRoot,
+                    accelSysfsRoot = accelRoot,
+                ),
             )
             // Poll A (10s): idle NPU (0 ctx -> 0 MHz D3cold) + baseline GPU idle residency
             val liveIdle = liveCollector.sample(CaffeineConfig(), nowElapsedMs = 10_000L)
@@ -2546,11 +2586,13 @@ class CorewatchUiTest {
         }
         val emptyNetRoot = java.io.File(tempRoot, "net").apply { mkdirs() }
         try {
-            val collector = com.droid.corewatch.data.TelemetryCollector(
-                context = app,
-                procPsiMemoryFile = lockedPsi,
-                procVmstatFile = vmstatFile,
-                netSysfsRoot = emptyNetRoot,
+            val collector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    procPsiMemoryFile = lockedPsi,
+                    procVmstatFile = vmstatFile,
+                    netSysfsRoot = emptyNetRoot,
+                ),
             )
             val sampled = collector.sample(CaffeineConfig(), nowElapsedMs = 5_000L)
             assertFalse(sampled.lmkd.psiReadable)
@@ -2587,7 +2629,7 @@ class CorewatchUiTest {
                 ethernet = EthernetTelemetrySnapshot(isConnected = true, interfaceName = "eth0", mtu = 1500),
             )
 
-            val vm = CorewatchViewModel(app)
+            val vm = createViewModel(app)
             vm.setSnapshotForTesting(snap)
 
             composeRule.setContent {
@@ -2634,7 +2676,7 @@ class CorewatchUiTest {
         val wrappedCtx = object : android.content.ContextWrapper(app) {
             override fun getPackageName(): String = customPkg
         }
-        val collector = com.droid.corewatch.data.TelemetryCollector(wrappedCtx)
+        val collector = trackCollector(com.droid.corewatch.data.TelemetryCollector(wrappedCtx))
         try {
             val selfKey = com.droid.corewatch.data.GraphicsStatsKey(10101, customPkg, 1L, 100L)
             val otherKey = com.droid.corewatch.data.GraphicsStatsKey(10102, "com.example.other", 1L, 100L)
@@ -2687,7 +2729,7 @@ class CorewatchUiTest {
     @Test
     fun adbGrantCommandUsesActivePackageName() {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val vm = CorewatchViewModel(app)
+        val vm = createViewModel(app)
         val customPkg = "com.example.corewatch.custom"
         val wrappedCtx = object : android.content.ContextWrapper(app) {
             override fun getPackageName(): String = customPkg
@@ -2714,5 +2756,246 @@ class CorewatchUiTest {
         assertTrue(copied.contains("pm grant --user current $customPkg android.permission.DUMP"))
         assertTrue(copied.contains("pm grant --user current $customPkg android.permission.PACKAGE_USAGE_STATS"))
         assertFalse(copied.contains("com.droid.corewatch"))
+    }
+
+    private class DeferredUnlockTileService : CaffeineTileService() {
+        var pendingUnlockAction: Runnable? = null
+
+        override fun runAfterUnlock(action: Runnable) {
+            pendingUnlockAction = action
+        }
+    }
+
+    @Test
+    fun caffeineTileServiceEnforcesLowBatteryCutoffAutoRulesAndLockscreenGate() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        CaffeineController.init(app)
+        try {
+            // (a) Discharging battery < 15% prevents CaffeineTileService.onClick() from acquiring wake lock.
+            @Suppress("DEPRECATION")
+            app.sendStickyBroadcast(
+                android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                    putExtra(android.os.BatteryManager.EXTRA_LEVEL, 10)
+                    putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                    putExtra(
+                        android.os.BatteryManager.EXTRA_STATUS,
+                        android.os.BatteryManager.BATTERY_STATUS_DISCHARGING,
+                    )
+                    putExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0)
+                },
+            )
+            CaffeineController.setAutoRules(app, autoOnAcCharging = false, autoOnExternalDisplay = false)
+            CaffeineController.setDuration(app, CaffeineDuration.Off)
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false)
+
+            val service = Robolectric.buildService(CaffeineTileService::class.java).create().get()
+            service.onStartListening()
+            service.onClick()
+            val lowBattEval = CaffeineController.evaluateCurrent(app)
+            assertTrue(lowBattEval.cutoffTriggered)
+            assertFalse(lowBattEval.isActive)
+            assertFalse(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(android.service.quicksettings.Tile.STATE_INACTIVE, service.qsTile.state)
+            assertTrue(service.qsTile.subtitle.toString().contains("Battery < 15%"))
+
+            // (b) When auto-AC rule is enabled on AC and manual duration is toggled Off, syncWakeLock
+            // keeps wake lock active and tile remains STATE_ACTIVE ("Auto").
+            @Suppress("DEPRECATION")
+            app.sendStickyBroadcast(
+                android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                    putExtra(android.os.BatteryManager.EXTRA_LEVEL, 80)
+                    putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                    putExtra(
+                        android.os.BatteryManager.EXTRA_STATUS,
+                        android.os.BatteryManager.BATTERY_STATUS_CHARGING,
+                    )
+                    putExtra(
+                        android.os.BatteryManager.EXTRA_PLUGGED,
+                        android.os.BatteryManager.BATTERY_PLUGGED_AC,
+                    )
+                },
+            )
+            CaffeineController.setAutoRules(app, autoOnAcCharging = true, autoOnExternalDisplay = false)
+            CaffeineController.setDuration(app, CaffeineDuration.Off)
+            service.onStartListening()
+            assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, service.qsTile.state)
+            assertEquals("Auto", service.qsTile.subtitle.toString())
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+
+            // Click 1 -> manual Indefinite active
+            service.onClick()
+            assertEquals(CaffeineDuration.Indefinite, CaffeineController.config.value.duration)
+            assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, service.qsTile.state)
+            assertEquals("Indefinite", service.qsTile.subtitle.toString())
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+
+            // Click 2 -> manual Off, but auto-AC rule remains active so wake lock stays held
+            service.onClick()
+            assertEquals(CaffeineDuration.Off, CaffeineController.config.value.duration)
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, service.qsTile.state)
+            assertEquals("Auto", service.qsTile.subtitle.toString())
+
+            // (c) When isLocked is true, onClick() routes through unlockAndRun instead of mutating state
+            // immediately.
+            CaffeineController.setAutoRules(app, autoOnAcCharging = false, autoOnExternalDisplay = false)
+            CaffeineController.setDuration(app, CaffeineDuration.Off)
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false)
+            val lockedService = Robolectric.buildService(DeferredUnlockTileService::class.java).create().get()
+            org.robolectric.Shadows.shadowOf(lockedService).setLocked(true)
+            lockedService.onStartListening()
+            lockedService.onClick()
+            assertNotNull(lockedService.pendingUnlockAction)
+            assertEquals(CaffeineDuration.Off, CaffeineController.config.value.duration)
+            assertFalse(CaffeineController.isWakeLockHeldForTesting())
+
+            lockedService.pendingUnlockAction!!.run()
+            assertEquals(CaffeineDuration.Indefinite, CaffeineController.config.value.duration)
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(android.service.quicksettings.Tile.STATE_ACTIVE, lockedService.qsTile.state)
+        } finally {
+            CaffeineController.setAutoRules(app, autoOnAcCharging = false, autoOnExternalDisplay = false)
+            CaffeineController.setDuration(app, CaffeineDuration.Off)
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false)
+        }
+    }
+
+    @Test
+    fun corewatchViewModelDefaultConstructorDispatchesOffMainThreadAndClearsCleanly() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        // Verify public single-arg constructor (used by AndroidViewModelFactory) defaults to
+        // Dispatchers.Default.
+        val defaultVm = CorewatchViewModel(app).also { trackedViewModels += it }
+        val defaultDispatcher = org.robolectric.util.ReflectionHelpers.getField<CoroutineDispatcher>(
+            defaultVm,
+            "sampleDispatcher",
+        )
+        assertEquals(Dispatchers.Default, defaultDispatcher)
+
+        // Verify with a dedicated single-thread worker dispatcher that sampling runs off the main
+        // thread and clearForTesting() shuts down TelemetryCollector executors cleanly.
+        val workerThreadNames = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val exec = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(
+                {
+                    workerThreadNames += Thread.currentThread().name
+                    r.run()
+                },
+                "cw-test-sample-worker",
+            ).apply { isDaemon = true }
+        }
+        try {
+            val workerDispatcher = exec.asCoroutineDispatcher()
+            val vm = createViewModel(app, workerDispatcher)
+            vm.toggleCaffeineQuick()
+            vm.resetSessionHistory()
+            vm.triggerWifiScan()
+            vm.onPermissionsUpdated()
+            exec.submit {}.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertTrue(workerThreadNames.isNotEmpty())
+            assertTrue(workerThreadNames.all { it == "cw-test-sample-worker" })
+            assertTrue(vm.state.value.snapshot.cpuCores.isNotEmpty())
+
+            vm.clearForTesting()
+            val collector = org.robolectric.util.ReflectionHelpers.getField<com.droid.corewatch.data.TelemetryCollector>(
+                vm,
+                "collector",
+            )
+            val btExec = org.robolectric.util.ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+                collector,
+                "btStackExecutor",
+            )
+            assertTrue(btExec.isShutdown)
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
+    fun telemetryCollectorClearsPrivilegedCachesOnRevocationAndCloseAndRejectsDotDotInterface() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowApp = org.robolectric.Shadows.shadowOf(app)
+        val tempRoot = java.nio.file.Files.createTempDirectory("corewatch_hardening").toFile()
+        try {
+            // Multi-page (> 8 KiB) /proc/vmstat file with oom_kill near the end.
+            val vmstatFile = java.io.File(tempRoot, "vmstat").apply {
+                writeText("nr_free_pages 50000\n".repeat(450) + "oom_kill 9\n")
+            }
+            // Sentinel mtu file outside netSysfsRoot to ensure ".." cannot escape.
+            java.io.File(tempRoot, "mtu").writeText("1492\n")
+            val netRoot = java.io.File(tempRoot, "net").apply { mkdirs() }
+            val cm = app.getSystemService(android.net.ConnectivityManager::class.java)
+            val shadowCm = org.robolectric.Shadows.shadowOf(cm)
+            shadowCm.clearAllNetworks()
+            val badNet = org.robolectric.shadows.ShadowNetwork.newInstance(401)
+            val badCaps = org.robolectric.shadows.ShadowNetworkCapabilities.newInstance().also { caps ->
+                val sc = org.robolectric.Shadows.shadowOf(caps)
+                sc.addTransportType(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)
+                sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                sc.addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            }
+            val badLp = android.net.LinkProperties().apply {
+                interfaceName = ".."
+                mtu = 0
+            }
+            shadowCm.addNetwork(badNet, null)
+            shadowCm.setNetworkCapabilities(badNet, badCaps)
+            shadowCm.setLinkProperties(badNet, badLp)
+
+            val collector = trackCollector(
+                com.droid.corewatch.data.TelemetryCollector(
+                    context = app,
+                    procVmstatFile = vmstatFile,
+                    netSysfsRoot = netRoot,
+                ),
+            )
+            // Pre-populate privileged caches and deny DUMP permission.
+            org.robolectric.util.ReflectionHelpers.setField(
+                collector,
+                "cachedBtDumpsysText",
+                "mCodecConfig: {codecName:LDAC,mCodecType:4}",
+            )
+            org.robolectric.util.ReflectionHelpers.setField(
+                collector,
+                "cachedDumpsysWifiMeta",
+                com.droid.corewatch.data.WifiDumpsysRegMetadata(countryAndSource = "US" to "dumpsys"),
+            )
+            shadowApp.denyPermissions(android.Manifest.permission.DUMP)
+
+            val snap = collector.sample(CaffeineConfig(), nowElapsedMs = 1_000L)
+            assertEquals(9L, snap.lmkd.vmstatOomKills)
+            assertEquals(0, snap.ethernet.mtu)
+            assertEquals(
+                "",
+                org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedBtDumpsysText"),
+            )
+            assertEquals(
+                com.droid.corewatch.data.WifiDumpsysRegMetadata(),
+                org.robolectric.util.ReflectionHelpers.getField<com.droid.corewatch.data.WifiDumpsysRegMetadata>(
+                    collector,
+                    "cachedDumpsysWifiMeta",
+                ),
+            )
+
+            // Verify close() clears raw dumpsys buffers too.
+            org.robolectric.util.ReflectionHelpers.setField(collector, "cachedBtDumpsysText", "stale-bt")
+            org.robolectric.util.ReflectionHelpers.setField(collector, "cachedUsbDumpsysText", "stale-usb")
+            org.robolectric.util.ReflectionHelpers.setField(collector, "cachedExitInfoDumpText", "stale-exit")
+            collector.close()
+            assertEquals(
+                "",
+                org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedBtDumpsysText"),
+            )
+            assertEquals(
+                "",
+                org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedUsbDumpsysText"),
+            )
+            assertEquals(
+                "",
+                org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedExitInfoDumpText"),
+            )
+        } finally {
+            tempRoot.deleteRecursively()
+        }
     }
 }
