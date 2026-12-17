@@ -72,8 +72,9 @@ data class IvpuParamInfo(
 }
 
 /**
- * Unprivileged DRM/Accel ioctl bridge (`DRM_IOCTL_VERSION` on `/dev/dri/renderD128` and `/dev/accel0`,
- * plus read-only `DRM_IOCTL_IVPU_GET_PARAM` on `/dev/accel0` for Intel Lunar Lake / Meteor Lake NPUs).
+ * Unprivileged DRM/Accel ioctl bridge (`DRM_IOCTL_VERSION` on `/dev/dri/renderD*`, `/dev/dri/card*`,
+ * and `/dev/accel*`, plus `DRM_IOCTL_IVPU_GET_PARAM` and `DRM_IOCTL_IVPU_METRIC_STREAMER_*` on
+ * verified `intel_vpu` `/dev/accel*` nodes for Intel Lunar Lake / Meteor Lake NPUs).
  */
 object AccelIoctlBridge {
     internal var testDrmVersionProvider: ((String) -> String?)? = null
@@ -87,6 +88,18 @@ object AccelIoctlBridge {
         }.getOrDefault(false)
     }
 
+    private val accelPathRegex = Regex("""^/dev/accel(?:/accel)?\d+$""")
+    private val driPathRegex = Regex("""^/dev/dri/(?:card|renderD)\d+$""")
+
+    internal fun isAllowedAccelPath(path: String): Boolean =
+        path.length < 128 && accelPathRegex.matches(path)
+
+    internal fun isAllowedDriPath(path: String): Boolean =
+        path.length < 128 && driPathRegex.matches(path)
+
+    internal fun isAllowedDrmOrAccelPath(path: String): Boolean =
+        isAllowedDriPath(path) || isAllowedAccelPath(path)
+
     @JvmStatic
     private external fun nativeQueryDrmVersion(path: String): String?
 
@@ -96,12 +109,21 @@ object AccelIoctlBridge {
     @JvmStatic
     private external fun nativeQueryDrmConnectors(path: String): String?
 
+    @JvmStatic
+    private external fun nativeCloseMetricStreamer()
+
+    fun closeMetricStreamer() {
+        if (nativeLoaded) {
+            runCatching { nativeCloseMetricStreamer() }
+        }
+    }
+
     fun queryDrmConnectors(path: String = "/dev/dri/card0"): List<DrmConnectorVrrInfo> {
         val raw = try {
             val override = testDrmConnectorsProvider
             if (override != null) {
                 override(path)
-            } else if (nativeLoaded) {
+            } else if (nativeLoaded && isAllowedDriPath(path)) {
                 nativeQueryDrmConnectors(path)
             } else {
                 null
@@ -139,7 +161,7 @@ object AccelIoctlBridge {
             val override = testDrmVersionProvider
             if (override != null) {
                 override(path)
-            } else if (nativeLoaded) {
+            } else if (nativeLoaded && isAllowedDrmOrAccelPath(path)) {
                 nativeQueryDrmVersion(path)
             } else {
                 null
@@ -166,7 +188,7 @@ object AccelIoctlBridge {
             val override = testIvpuParamsProvider
             if (override != null) {
                 override(path, heartbeatOnly)
-            } else if (nativeLoaded) {
+            } else if (nativeLoaded && isAllowedAccelPath(path)) {
                 nativeQueryIvpuParams(path, heartbeatOnly)
             } else {
                 null

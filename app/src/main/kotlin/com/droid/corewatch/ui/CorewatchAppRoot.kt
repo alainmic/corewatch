@@ -102,6 +102,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
@@ -2527,13 +2528,14 @@ private fun FrameJankCardHost(vm: CorewatchViewModel) {
                                     color = cs.onSurfaceVariant,
                                 )
                             }
+                            val packageName = LocalContext.current.packageName
                             Spacer(Modifier.width(10.dp))
                             FilterChip(
                                 selected = false,
                                 onClick = {
                                     vm.copyTextToClipboard(
                                         label = "ADB Grant GraphicsStats",
-                                        text = "adb shell pm grant --user current com.droid.corewatch android.permission.DUMP && adb shell pm grant --user current com.droid.corewatch android.permission.PACKAGE_USAGE_STATS",
+                                        text = "adb shell pm grant --user current $packageName android.permission.DUMP && adb shell pm grant --user current $packageName android.permission.PACKAGE_USAGE_STATS",
                                         bannerMessage = "Copied ADB GraphicsStats permission command to clipboard",
                                     )
                                 },
@@ -2953,19 +2955,21 @@ private fun BluetoothTab(
                                         style = CorewatchMonoTypography.hudSmall,
                                         color = cs.onSurfaceVariant,
                                     )
+                                    val packageName = LocalContext.current.packageName
                                     Text(
-                                        text = "adb shell pm grant --user current com.droid.corewatch android.permission.DUMP",
+                                        text = "adb shell pm grant --user current $packageName android.permission.DUMP",
                                         style = CorewatchMonoTypography.hudSmall,
                                         color = cs.primary,
                                     )
                                 }
+                                val btPackageName = LocalContext.current.packageName
                                 Spacer(Modifier.width(12.dp))
                                 FilterChip(
                                     selected = false,
                                     onClick = {
                                         vm.copyTextToClipboard(
                                             label = "ADB Grant DUMP",
-                                            text = "adb shell pm grant --user current com.droid.corewatch android.permission.DUMP",
+                                            text = "adb shell pm grant --user current $btPackageName android.permission.DUMP",
                                             bannerMessage = "Copied ADB DUMP permission command to clipboard",
                                         )
                                     },
@@ -4484,6 +4488,7 @@ private fun UsbPeripheralsTab(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // 1. Fleet Summary & Type-C Port Status Card
+            val usbPackageName = LocalContext.current.packageName
             UsbSummaryAndTypeCCard(
                 usb = usb,
                 batterySummary = snap.battery.statusSummary,
@@ -4491,7 +4496,7 @@ private fun UsbPeripheralsTab(
                 onCopyAdbDumpCommand = {
                     vm.copyTextToClipboard(
                         label = "ADB Grant DUMP",
-                        text = "adb shell pm grant --user current com.droid.corewatch android.permission.DUMP",
+                        text = "adb shell pm grant --user current $usbPackageName android.permission.DUMP",
                         bannerMessage = "Copied ADB DUMP permission command to clipboard",
                     )
                 },

@@ -257,6 +257,10 @@ class CorewatchDataUnitTest {
         assertTrue(md.contains("2 cores (1P + 1E)"))
         assertTrue(md.contains("CPU Package: 64.2 °C"))
         assertTrue(md.contains("30Hz Bottleneck"))
+        val mdLink = DiagnosticReportBuilder.buildMarkdownReport(
+            snap.copy(displays = listOf(dispWarn.copy(name = "![x](https://example.com)|bad"))),
+        )
+        assertTrue(mdLink.contains("`![x](https://example.com)_bad`"))
     }
 
     @Test
@@ -2202,5 +2206,24 @@ class CorewatchDataUnitTest {
         )
         assertTrue(md.contains("SYSTEM-WIDE LMKD"))
         assertTrue(md.contains("OOM `3`"))
+    }
+
+    @Test
+    fun accelIoctlBridgeValidatesDeviceNodePaths() {
+        assertTrue(AccelIoctlBridge.isAllowedAccelPath("/dev/accel0"))
+        assertTrue(AccelIoctlBridge.isAllowedAccelPath("/dev/accel/accel0"))
+        assertFalse(AccelIoctlBridge.isAllowedAccelPath("/dev/accelerator"))
+        assertFalse(AccelIoctlBridge.isAllowedAccelPath("/dev/accel/../null"))
+        assertFalse(AccelIoctlBridge.isAllowedAccelPath("/dev/dri/card0"))
+        assertFalse(AccelIoctlBridge.isAllowedAccelPath("/dev/accel" + "0".repeat(130)))
+
+        assertTrue(AccelIoctlBridge.isAllowedDriPath("/dev/dri/card0"))
+        assertTrue(AccelIoctlBridge.isAllowedDriPath("/dev/dri/renderD128"))
+        assertFalse(AccelIoctlBridge.isAllowedDriPath("/dev/dri/card0/../renderD128"))
+        assertFalse(AccelIoctlBridge.isAllowedDriPath("/dev/accel0"))
+
+        assertTrue(AccelIoctlBridge.isAllowedDrmOrAccelPath("/dev/dri/renderD128"))
+        assertTrue(AccelIoctlBridge.isAllowedDrmOrAccelPath("/dev/accel0"))
+        assertFalse(AccelIoctlBridge.isAllowedDrmOrAccelPath("/dev/null"))
     }
 }
