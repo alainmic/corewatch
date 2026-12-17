@@ -154,9 +154,7 @@ object GraphicsStatsParsers {
 
     fun parseDumpsysGraphicsStats(rawText: String): List<PackageGraphicsStatsRecord> {
         if (rawText.isBlank()) return emptyList()
-        if (rawText.contains("Permission Denial:", ignoreCase = true) ||
-            rawText.contains("SecurityException", ignoreCase = true)
-        ) {
+        if (SysfsParsers.isDumpsysServiceDenialOutput(rawText)) {
             return emptyList()
         }
 

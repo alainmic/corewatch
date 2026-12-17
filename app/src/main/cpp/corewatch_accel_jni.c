@@ -204,6 +204,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
 
 static pthread_mutex_t g_msMutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_msFd = -1;
+static uint64_t g_msCtxId = 0;
 static char g_msPath[128] = {0};
 static uint64_t g_curStreamDpuRaw = 0;
 static uint64_t g_curStreamNceRaw = 0;
@@ -217,6 +218,7 @@ static void cw_close_metric_streamer_locked(void) {
         close(g_msFd);
         g_msFd = -1;
     }
+    g_msCtxId = 0;
     g_msPath[0] = '\0';
     g_curStreamDpuRaw = 0;
     g_curStreamNceRaw = 0;
@@ -303,8 +305,8 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
     }
     struct cw_drm_ivpu_param ctx = { .param = CW_DRM_IVPU_PARAM_CONTEXT_ID, .index = 0, .value = 0 };
     int ctxOk = (ioctl(fd, CW_DRM_IOCTL_IVPU_GET_PARAM, &ctx) == 0);
-    /* Subtract our probe fd (2) plus our persistent metric streamer fd (1) if currently open. */
-    uint64_t selfContextBase = (g_msFd >= 0) ? 3ULL : 2ULL;
+    /* Subtract our probe fd (2) plus our persistent metric streamer fd (1) if it occupies a lower slot. */
+    uint64_t selfContextBase = (g_msFd >= 0 && g_msCtxId >= 2ULL && g_msCtxId < ctx.value) ? 3ULL : 2ULL;
     jlong activeContexts = 0;
     if (ctxOk && ctx.value >= selfContextBase) {
         activeContexts = (jlong)(ctx.value - selfContextBase);
@@ -339,6 +341,12 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
                     st.sampling_period_ns = 4000000ULL;
                     st.read_period_samples = 1;
                     if (ioctl(g_msFd, CW_DRM_IOCTL_IVPU_METRIC_STREAMER_START, &st) == 0) {
+                        struct cw_drm_ivpu_param msCtx = {
+                            .param = CW_DRM_IVPU_PARAM_CONTEXT_ID,
+                            .index = 0,
+                            .value = 0
+                        };
+                        g_msCtxId = (ioctl(g_msFd, CW_DRM_IOCTL_IVPU_GET_PARAM, &msCtx) == 0) ? msCtx.value : 0ULL;
                         memcpy(g_msPath, pathBuf, pathLen + 1);
                         g_curStreamDpuRaw = 0;
                         g_curStreamNceRaw = 0;
@@ -347,6 +355,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
                     } else {
                         close(g_msFd);
                         g_msFd = -1;
+                        g_msCtxId = 0;
                     }
                 }
             }

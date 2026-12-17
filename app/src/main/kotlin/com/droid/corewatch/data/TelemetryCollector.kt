@@ -917,9 +917,7 @@ class TelemetryCollector(
                         maxLines = 1_024,
                         maxChars = 131_072,
                     )
-                    if (output.contains("Can't find service", ignoreCase = true) ||
-                        output.contains("Permission Denial", ignoreCase = true)
-                    ) {
+                    if (SysfsParsers.isDumpsysServiceDenialOutput(output)) {
                         thermalDumpDenied = true
                         synchronized(privilegedCacheLock) {
                             cachedThermalServiceSensors = emptyList()
@@ -1144,9 +1142,7 @@ class TelemetryCollector(
                         maxLines = 40_000,
                         maxChars = 4_194_304,
                     )
-                    if (output.contains("Can't find service", ignoreCase = true) ||
-                        output.contains("Permission Denial", ignoreCase = true)
-                    ) {
+                    if (SysfsParsers.isDumpsysServiceDenialOutput(output)) {
                         exitInfoDumpDenied = true
                         synchronized(privilegedCacheLock) {
                             cachedExitInfoDumpText = ""
@@ -1810,15 +1806,16 @@ class TelemetryCollector(
                 try {
                     val lineFilter = WifiDumpsysLineFilter(WIFI_DUMPSYS_MAX_CHARS)
                     var denied = false
+                    var nonBlankLinesSeen = 0
                     val filtered = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "wifi"),
                         maxLines = 30_000,
                         maxChars = WIFI_DUMPSYS_MAX_CHARS,
                         onFinish = { sb -> if (!denied) lineFilter.finish(sb) },
                     ) { line, sb ->
-                        if (line.contains("Permission Denial", ignoreCase = true) ||
-                            line.contains("Can't find service", ignoreCase = true)
-                        ) {
+                        val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) nonBlankLinesSeen++
+                        if (nonBlankLinesSeen <= 3 && SysfsParsers.isDumpsysServiceDenialLine(trimmed)) {
                             denied = true
                             false
                         } else {
@@ -2781,9 +2778,7 @@ class TelemetryCollector(
                                     maxChars = 2_097_152,
                                 )
                             }.getOrDefault("")
-                            if (dumpOut.contains("Permission Denial", ignoreCase = true) ||
-                                dumpOut.contains("Can't find service", ignoreCase = true)
-                            ) {
+                            if (SysfsParsers.isDumpsysServiceDenialOutput(dumpOut)) {
                                 btStackDumpDenied = true
                                 synchronized(privilegedCacheLock) {
                                     cachedBtDumpsysText = ""
@@ -2831,10 +2826,14 @@ class TelemetryCollector(
                 cachedBtDumpsysText to btDumpsysGeneration
             }
             val cacheKey = "$routeName|$audioModeLabel|$generation"
-            val cachedCodec = synchronized(privilegedCacheLock) {
-                if (cacheKey == cachedLogcatCodecKey) cachedLogcatCodecSnapshot else null
+            val (isCacheHit, cachedCodec) = synchronized(privilegedCacheLock) {
+                if (cacheKey == cachedLogcatCodecKey) {
+                    true to cachedLogcatCodecSnapshot
+                } else {
+                    false to null
+                }
             }
-            val logCodec = if (cachedCodec != null) {
+            val logCodec = if (isCacheHit) {
                 cachedCodec
             } else if (combinedSource.isNotBlank()) {
                 val parsed = WirelessTelemetryParsers.parseA2dpLogcatCodec(combinedSource, routeName, audioModeLabel)
@@ -3278,9 +3277,7 @@ class TelemetryCollector(
                         maxLines = 45_000,
                         maxChars = 2_097_152,
                     )
-                    if (output.contains("Permission Denial", ignoreCase = true) ||
-                        output.contains("Can't find service", ignoreCase = true)
-                    ) {
+                    if (SysfsParsers.isDumpsysServiceDenialOutput(output)) {
                         graphicsStatsDumpDenied = true
                         synchronized(privilegedCacheLock) {
                             vrrAndFrameTracker.clearGraphicsStatsState()
@@ -3336,16 +3333,16 @@ class TelemetryCollector(
                     var insidePortManager = false
                     var braceDepth = 0
                     var denied = false
+                    var nonBlankLinesSeen = 0
                     val output = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "usb"),
                         maxLines = 3_500,
                         maxChars = 131_072,
                     ) { line, sb ->
                         val trimmed = line.trim()
+                        if (trimmed.isNotEmpty()) nonBlankLinesSeen++
                         if (!insidePortManager) {
-                            if (line.contains("Permission Denial", ignoreCase = true) ||
-                                line.contains("Can't find service", ignoreCase = true)
-                            ) {
+                            if (nonBlankLinesSeen <= 3 && SysfsParsers.isDumpsysServiceDenialLine(trimmed)) {
                                 denied = true
                                 false
                             } else if (trimmed.startsWith("port_manager={")) {
@@ -3531,10 +3528,11 @@ class TelemetryCollector(
                 for (aInfo in usbAudioDevices) {
                     val prodName = aInfo.productName?.toString()?.trim().orEmpty()
                     val matchedRaw = audioCandidates.firstOrNull { r ->
-                        prodName.isNotEmpty() && (
-                            r.product.contains(prodName, ignoreCase = true) ||
-                                prodName.contains(r.product.trim(), ignoreCase = true)
-                            )
+                        val rawProd = r.product.trim()
+                        prodName.isNotEmpty() &&
+                            rawProd.isNotEmpty() &&
+                            (rawProd.contains(prodName, ignoreCase = true) ||
+                                prodName.contains(rawProd, ignoreCase = true))
                     } ?: audioCandidates.singleOrNull()
                     if (matchedRaw != null) {
                         val maxHz = runCatching { aInfo.sampleRates.maxOrNull() }.getOrNull() ?: 48_000

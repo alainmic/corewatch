@@ -2715,4 +2715,104 @@ class CorewatchDataUnitTest {
         val parsed = GraphicsStatsParsers.parseDumpsysGraphicsStats(bigDump)
         assertEquals(512, parsed.size)
     }
+
+    @Test
+    fun dumpsysServiceDenialDetectionIgnoresBodyOccurrences() {
+        assertFalse(SysfsParsers.isDumpsysServiceDenialOutput(""))
+        assertFalse(SysfsParsers.isDumpsysServiceDenialOutput("   \n\n  "))
+        assertTrue(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "Permission Denial: can't dump WifiService from pid=123, uid=10200",
+            ),
+        )
+        assertTrue(SysfsParsers.isDumpsysServiceDenialOutput("Can't find service: thermalservice"))
+        assertTrue(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "\n  \nDUMP OF SERVICE wifi:\nHeader line 2\n  permission denial: can't dump wifi\n",
+            ),
+        )
+        assertTrue(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "\nHeader 1\nHeader 2\nCan't find service: bluetooth_manager\n",
+            ),
+        )
+        assertFalse(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "Line 1\nLine 2\nLine 3\nPermission Denial: historical log entry\n",
+            ),
+        )
+        assertFalse(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "Line 1\nLine 2\nLine 3\nCan't find service: nested helper\n",
+            ),
+        )
+        assertFalse(
+            SysfsParsers.isDumpsysServiceDenialOutput(
+                "Header: Permission Denial embedded mid-line\n",
+            ),
+        )
+
+        // parseWifiDumpsysRegMetadata rejects leading denials but parses valid dumps mentioning
+        // Permission Denial deeper in the body.
+        assertNull(
+            WirelessTelemetryParsers.parseWifiDumpsysRegMetadata("Can't find service: wifi")
+                .countryAndSource,
+        )
+        val wifiDumpWithBodyDenial = """
+            WifiService:
+            WifiCountryCode:
+            mTelephonyCountryCode: US
+            2026-12-17 12:00:00.000 Permission Denial: caller lacked scan permission
+            mDriverCountryCode: CA
+            SupportedChannelListIn6g[5955, 5975]
+        """.trimIndent()
+        val wifiMeta = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(wifiDumpWithBodyDenial)
+        assertEquals("CA" to "Driver RegDomain (dumpsys)", wifiMeta.countryAndSource)
+        assertTrue(wifiMeta.driver6GhzChannelListSeen)
+        assertFalse(wifiMeta.driver6GhzChannelListEmpty)
+
+        // parseBluetoothAudioDropStats rejects leading denials but parses valid dumps with body text.
+        val deniedBtDrops = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
+            dumpsysText = "Permission Denial: can't dump bluetooth_manager",
+            logcatText = "",
+        )
+        assertFalse(deniedBtDrops.hasStackCounters)
+        val btDumpWithBodyDenial = """
+            Bluetooth Status
+              enabled: true
+              name: PixelBook
+            Permission Denial: unrelated event in historical log
+            Profile: A2dpService
+              A2DP State:
+                Counts (enqueue/dequeue/readbuf) : 500 / 498 / 996
+                Counts (flushed/dropped/dropouts) : 0 / 2 / 1
+        """.trimIndent()
+        val btDrops = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
+            dumpsysText = btDumpWithBodyDenial,
+            logcatText = "",
+        )
+        assertTrue(btDrops.hasStackCounters)
+        assertEquals(500L, btDrops.a2dpTxEnqueued)
+        assertEquals(2L, btDrops.a2dpTxDropped)
+
+        // parseDumpsysGraphicsStats rejects leading denials but parses valid dumps with body text.
+        assertTrue(
+            GraphicsStatsParsers.parseDumpsysGraphicsStats("Can't find service: graphicsstats")
+                .isEmpty(),
+        )
+        val gfxDumpWithBodyDenial = """
+            UID: 10204
+            Package: com.android.systemui
+            Version: 37
+            Stats since: 1793664000014ns
+            Stats end: 1793715546093ns
+            Total frames rendered: 120
+            Janky frames: 3 (2.50%)
+            Permission Denial: ignored body note
+        """.trimIndent()
+        val gfxRecords = GraphicsStatsParsers.parseDumpsysGraphicsStats(gfxDumpWithBodyDenial)
+        assertEquals(1, gfxRecords.size)
+        assertEquals(120L, gfxRecords.single().totalFrames)
+        assertEquals(3L, gfxRecords.single().jankyFrames)
+    }
 }

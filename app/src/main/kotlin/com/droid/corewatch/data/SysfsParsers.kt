@@ -764,6 +764,32 @@ object SysfsParsers {
         )
     }
 
+    /**
+     * Returns `true` if a trimmed `dumpsys` line indicates a service-level permission denial or
+     * missing system service error.
+     */
+    fun isDumpsysServiceDenialLine(trimmedLine: String): Boolean =
+        trimmedLine.startsWith("Permission Denial", ignoreCase = true) ||
+            trimmedLine.startsWith("Can't find service", ignoreCase = true)
+
+    /**
+     * Returns `true` if `dumpsys` output reports a service-level permission denial or missing
+     * service within its first 3 non-blank lines, avoiding false rejections when those phrases
+     * appear deeper inside valid service dumps.
+     */
+    fun isDumpsysServiceDenialOutput(rawText: String): Boolean {
+        if (rawText.isBlank()) return false
+        var nonBlank = 0
+        for (line in rawText.lineSequence()) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty()) continue
+            nonBlank++
+            if (nonBlank > 3) return false
+            if (isDumpsysServiceDenialLine(trimmed)) return true
+        }
+        return false
+    }
+
     private fun parseFreqToMhz(raw: String?): Int? {
         if (raw.isNullOrBlank()) return null
         val v = raw.trim().toLongOrNull() ?: return null

@@ -1290,7 +1290,7 @@ object WirelessTelemetryParsers {
      * cached Wi-Fi RRO 6 GHz booleans from `dumpsys wifi`.
      */
     fun parseWifiDumpsysRegMetadata(dumpsysText: String): WifiDumpsysRegMetadata {
-        if (dumpsysText.isBlank() || dumpsysText.contains("Permission Denial", ignoreCase = true)) {
+        if (dumpsysText.isBlank() || SysfsParsers.isDumpsysServiceDenialOutput(dumpsysText)) {
             return WifiDumpsysRegMetadata()
         }
         val matches = HashMap<Int, Pair<String, String>>(6)
@@ -1733,7 +1733,7 @@ object WirelessTelemetryParsers {
         var leBufferBytes = 0
 
         var hasDumpsys = false
-        if (dumpsysText.isNotBlank() && !dumpsysText.contains("Permission Denial", ignoreCase = true)) {
+        if (dumpsysText.isNotBlank() && !SysfsParsers.isDumpsysServiceDenialOutput(dumpsysText)) {
             var section = "NONE"
             for (rawLine in dumpsysText.lineSequence().take(40_000)) {
                 val line = rawLine.trim()
