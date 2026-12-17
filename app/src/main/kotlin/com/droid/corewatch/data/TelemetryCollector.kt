@@ -109,6 +109,46 @@ class TelemetryCollector(
         val selectableSummary: String?,
     )
 
+    internal class WifiDumpsysLineFilter(private val maxChars: Int = WIFI_DUMPSYS_MAX_CHARS) {
+        private var countrySummaryLines = 0
+        private var countryLines = 0
+        private var chan6gLines = 0
+        private var res6gLines = 0
+        private var iwlwifiLines = 0
+
+        fun accept(line: String, sb: StringBuilder): Boolean {
+            val matchCountrySummary =
+                line.contains("mDriverCountryCode:", ignoreCase = true) ||
+                    line.contains("mOverrideCountryCode:", ignoreCase = true) ||
+                    line.contains("mTelephonyCountryCode:", ignoreCase = true) ||
+                    line.contains("DefaultCountryCode(", ignoreCase = true)
+            val matchCountry =
+                !matchCountrySummary && line.contains("mCountryCodeFromDriver", ignoreCase = true)
+            val match6gChan = line.contains("SupportedChannelListIn6g")
+            val match6gRes =
+                line.contains("config_wifi6ghzSupport", ignoreCase = true) ||
+                    line.contains("config_wifiSoftap6ghzSupported", ignoreCase = true)
+            val matchDriver = line.contains("iwlwifi", ignoreCase = true)
+
+            val takeCountrySummary = matchCountrySummary && countrySummaryLines < 16
+            val takeCountry = matchCountry && countryLines < 32
+            val take6gChan = match6gChan && chan6gLines < 16
+            val take6gRes = match6gRes && res6gLines < 16
+            val takeDriver = matchDriver && iwlwifiLines < 2
+            if (takeCountrySummary || takeCountry || take6gChan || take6gRes || takeDriver) {
+                if (takeCountrySummary) countrySummaryLines++
+                if (takeCountry) countryLines++
+                if (take6gChan) chan6gLines++
+                if (take6gRes) res6gLines++
+                if (takeDriver) iwlwifiLines++
+                val lineCap = if (take6gChan) 1_536 else 512
+                val bounded = if (line.length > lineCap) line.substring(0, lineCap) else line
+                appendBoundedLine(sb, bounded, maxChars)
+            }
+            return true
+        }
+    }
+
     private val unreadablePaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val gpuActualFreqRing = FloatRingBuffer(60)
     private var cachedGpuBackend: GpuSysfsBackend? = null
@@ -124,6 +164,7 @@ class TelemetryCollector(
     private var latestWifiTransportInfo: WifiInfo? = null
     private val latestEthernetNetworks: MutableSet<Network> = ConcurrentHashMap.newKeySet()
     private val registrationLock = Any()
+    private val privilegedCacheLock = Any()
     private val closed = AtomicBoolean(false)
     private var networkCallbacksRegistered: Boolean = false
     private var registeredConnectivityManager: ConnectivityManager? = null
@@ -143,9 +184,13 @@ class TelemetryCollector(
     private var wifiScanCallback: WifiManager.ScanResultsCallback? = null
     @Volatile
     private var wifiScanResultsDirty: Boolean = true
+    @Volatile
     private var lastWifiCapSampleElapsedMs: Long = 0L
+    @Volatile
     private var cachedWifiCapabilities: WifiRadioCapabilities = WifiRadioCapabilities()
+    @Volatile
     private var lastWifiScanSampleElapsedMs: Long = 0L
+    @Volatile
     private var cachedWifiScanSnapshot: WifiScanTelemetrySnapshot = WifiScanTelemetrySnapshot()
     @Volatile
     private var lastWifiDumpsysSampleElapsedMs: Long = 0L
@@ -184,7 +229,9 @@ class TelemetryCollector(
     private val btStackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "corewatch-bt-stack").apply { isDaemon = true }
     }
+    @Volatile
     private var cachedLogcatCodecKey: String = ""
+    @Volatile
     private var cachedLogcatCodecSnapshot: BluetoothAudioCodecSnapshot? = null
     private var lastCpuSampleElapsedMs: Long = 0L
     private val lastCoreIdleTimeUs = HashMap<Int, Long>()
@@ -211,7 +258,9 @@ class TelemetryCollector(
     private var usbAudioCallback: AudioDeviceCallback? = null
     @Volatile
     private var usbTopologyDirty: Boolean = true
+    @Volatile
     private var lastUsbSampleElapsedMs: Long = 0L
+    @Volatile
     private var cachedUsbSnapshot: UsbPeripheralTelemetrySnapshot = UsbPeripheralTelemetrySnapshot()
     @Volatile
     private var lastUsbDumpsysSampleElapsedMs: Long = 0L
@@ -266,6 +315,10 @@ class TelemetryCollector(
     internal fun notifyA2dpConnectionChangedForTesting() {
         onA2dpConnectionOrProxyChanged()
     }
+
+    private fun hasDumpPermission(): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) ==
+            PackageManager.PERMISSION_GRANTED
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -345,26 +398,18 @@ class TelemetryCollector(
         graphicsStatsExecutor.shutdownNow()
         systemDumpExecutor.shutdownNow()
         processWatchdog.shutdownNow()
-        cachedBtDumpsysText = ""
-        cachedLogcatCodecKey = ""
-        cachedLogcatCodecSnapshot = null
-        cachedAudioDropStats = BluetoothAudioDropStats()
-        cachedUsbDumpsysText = ""
-        cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
-        cachedThermalServiceSensors = emptyList()
-        cachedExitInfoDumpText = ""
-        cachedExitInfoDumpValid = false
-    }
-
-    private fun appendBoundedLine(sb: StringBuilder, line: String, maxChars: Int): Boolean {
-        val remaining = maxChars - sb.length
-        if (remaining <= 0) return false
-        if (line.length + 1 <= remaining) {
-            sb.append(line).append('\n')
-            return sb.length < maxChars
+        synchronized(privilegedCacheLock) {
+            cachedBtDumpsysText = ""
+            cachedLogcatCodecKey = ""
+            cachedLogcatCodecSnapshot = null
+            cachedAudioDropStats = BluetoothAudioDropStats()
+            cachedUsbDumpsysText = ""
+            cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+            cachedThermalServiceSensors = emptyList()
+            cachedExitInfoDumpText = ""
+            cachedExitInfoDumpValid = false
+            vrrAndFrameTracker.clearGraphicsStatsState()
         }
-        sb.append(line, 0, remaining)
-        return false
     }
 
     private fun runBoundedCommand(
@@ -447,12 +492,14 @@ class TelemetryCollector(
     }
 
     fun resetWindowCounters() {
-        gfxStatsGeneration += 1L
-        lastGfxStatsSampleElapsedMs = 0L
+        synchronized(privilegedCacheLock) {
+            gfxStatsGeneration += 1L
+            lastGfxStatsSampleElapsedMs = 0L
+            vrrAndFrameTracker.reset()
+        }
         lastThermalDumpSampleElapsedMs = 0L
         lastExitInfoDumpSampleElapsedMs = 0L
         gpuActualFreqRing.clear()
-        vrrAndFrameTracker.reset()
         usbHotplugTracker.reset()
         invalidateWifiCaches()
         invalidateUsbCaches()
@@ -743,10 +790,7 @@ class TelemetryCollector(
 
         // When /sys/class/thermal & /sys/class/hwmon are SELinux-restricted, query live hardware
         // thermistors via `dumpsys thermalservice` (ThermalHAL) if `DUMP` permission is granted.
-        val hasDumpPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.DUMP,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasDumpPerm = hasDumpPermission()
         if (hasDumpPerm) {
             scheduleThermalServiceDumpRefresh(nowElapsedMs)
             val halSensors = cachedThermalServiceSensors
@@ -759,7 +803,9 @@ class TelemetryCollector(
                 }
             }
         } else {
-            cachedThermalServiceSensors = emptyList()
+            synchronized(privilegedCacheLock) {
+                cachedThermalServiceSensors = emptyList()
+            }
         }
 
         val avgLoad = if (cpuCores.isEmpty()) 0.25f else cpuCores.map { it.utilizationFraction }.average().toFloat()
@@ -792,8 +838,12 @@ class TelemetryCollector(
                         thermalDumpDenied = true
                     } else {
                         val parsed = SysfsParsers.parseThermalServiceDump(output)
-                        if (!closed.get() && parsed.isNotEmpty()) {
-                            cachedThermalServiceSensors = parsed
+                        if (parsed.isNotEmpty()) {
+                            synchronized(privilegedCacheLock) {
+                                if (!closed.get() && hasDumpPermission()) {
+                                    cachedThermalServiceSensors = parsed
+                                }
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -815,16 +865,19 @@ class TelemetryCollector(
         val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.takeIf { it > 0 } ?: 100
         val pct = if (level >= 0) {
-            ((level * 100f) / scale).toInt()
+            ((level * 100f) / scale).toInt().coerceIn(0, 100)
         } else {
-            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 } ?: 85
+            runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) }
+                .getOrNull()
+                ?.takeIf { it in 0..100 } ?: 0
         }
         val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
             ?: BatteryManager.BATTERY_STATUS_UNKNOWN
-        val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 1
+        val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val isPluggedIn = plugged != 0
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn)
+            (status == BatteryManager.BATTERY_STATUS_UNKNOWN && isPluggedIn) ||
+            (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
         val voltage = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 11_800)?.takeIf { it > 0 } ?: 11_800
         val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
             ?.takeIf { it in -400..1500 && it != 0 } ?: 310
@@ -919,22 +972,29 @@ class TelemetryCollector(
 
     private fun readLmkd(am: ActivityManager?, nowElapsedMs: Long): LmkdTelemetrySnapshot {
         val nowWallMs = System.currentTimeMillis()
-        val hasDumpPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.DUMP,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasDumpPerm = hasDumpPermission()
         if (hasDumpPerm) {
             scheduleExitInfoDumpRefresh(nowElapsedMs)
         } else {
-            cachedExitInfoDumpValid = false
-            cachedExitInfoDumpText = ""
+            synchronized(privilegedCacheLock) {
+                cachedExitInfoDumpValid = false
+                cachedExitInfoDumpText = ""
+            }
+        }
+
+        val (exitDumpValid, exitDumpText) = if (hasDumpPerm) {
+            synchronized(privilegedCacheLock) {
+                cachedExitInfoDumpValid to cachedExitInfoDumpText
+            }
+        } else {
+            false to ""
         }
 
         val isSystemWide: Boolean
-        val kills: List<LmkdKillEvent> = if (hasDumpPerm && cachedExitInfoDumpValid) {
+        val kills: List<LmkdKillEvent> = if (hasDumpPerm && exitDumpValid) {
             isSystemWide = true
             LmkdDumpParser.parseActivityExitInfoDump(
-                text = cachedExitInfoDumpText,
+                text = exitDumpText,
                 nowWallMs = nowWallMs,
             )
         } else {
@@ -1001,13 +1061,15 @@ class TelemetryCollector(
                     ) {
                         exitInfoDumpDenied = true
                     } else if (
-                        !closed.get() && (
-                            output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
-                                output.contains("ApplicationExitInfo #", ignoreCase = true)
-                            )
+                        output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
+                        output.contains("ApplicationExitInfo #", ignoreCase = true)
                     ) {
-                        cachedExitInfoDumpText = output
-                        cachedExitInfoDumpValid = true
+                        synchronized(privilegedCacheLock) {
+                            if (!closed.get() && hasDumpPermission()) {
+                                cachedExitInfoDumpText = output
+                                cachedExitInfoDumpValid = true
+                            }
+                        }
                     }
                 } catch (_: Throwable) {
                     // Best-effort; retain previous snapshot or fall back to self exit-info.
@@ -1640,9 +1702,10 @@ class TelemetryCollector(
 
     private fun scheduleWifiCountryDumpsysIfPermitted(nowElapsedMs: Long) {
         if (closed.get()) return
-        val hasDump = ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
-        if (!hasDump) {
-            cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+        if (!hasDumpPermission()) {
+            synchronized(privilegedCacheLock) {
+                cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+            }
             return
         }
         if (wifiDumpsysRefreshInFlight) return
@@ -1653,34 +1716,24 @@ class TelemetryCollector(
         runCatching {
             btStackExecutor.execute {
                 try {
+                    val lineFilter = WifiDumpsysLineFilter(WIFI_DUMPSYS_MAX_CHARS)
                     val filtered = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "wifi"),
                         maxLines = 30_000,
-                        maxChars = 16_384,
+                        maxChars = WIFI_DUMPSYS_MAX_CHARS,
                     ) { line, sb ->
-                        val matchCountry = line.contains("CountryCode", ignoreCase = true)
-                        val match6gChan = line.contains("SupportedChannelListIn6g")
-                        val match6gRes = line.contains("config_wifi6ghzSupport", ignoreCase = true) ||
-                            line.contains("config_wifiSoftap6ghzSupported", ignoreCase = true)
-                        val matchDriver = line.contains("iwlwifi", ignoreCase = true)
-                        if (matchCountry || match6gChan || match6gRes || matchDriver) {
-                            appendBoundedLine(sb, line, 16_384)
-                        } else {
-                            true
-                        }
+                        lineFilter.accept(line, sb)
                     }
                     val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(filtered)
-                    if (!closed.get() && (
-                        parsed.countryAndSource != null ||
-                            parsed.driver6GhzChannelListSeen ||
-                            parsed.wifiResConfig6GhzSta != null ||
-                            parsed.wifiResConfig6GhzSoftAp != null
-                        )
-                    ) {
-                        val prev = cachedDumpsysWifiMeta
-                        cachedDumpsysWifiMeta = parsed
-                        if (parsed != prev) {
-                            lastWifiCapSampleElapsedMs = 0L
+                    if (hasUsefulWifiDumpsysMetadata(parsed)) {
+                        synchronized(privilegedCacheLock) {
+                            if (!closed.get() && hasDumpPermission()) {
+                                val prev = cachedDumpsysWifiMeta
+                                cachedDumpsysWifiMeta = parsed
+                                if (parsed != prev) {
+                                    lastWifiCapSampleElapsedMs = 0L
+                                }
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -2291,15 +2344,14 @@ class TelemetryCollector(
 
     @Suppress("MissingPermission")
     private fun readBluetooth(nowElapsedMs: Long): BluetoothTelemetrySnapshot {
-        val hasDumpPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.DUMP,
-        ) == PackageManager.PERMISSION_GRANTED
+        val hasDumpPerm = hasDumpPermission()
         if (!hasDumpPerm) {
-            cachedBtDumpsysText = ""
-            cachedLogcatCodecKey = ""
-            cachedLogcatCodecSnapshot = null
-            cachedAudioDropStats = BluetoothAudioDropStats()
+            synchronized(privilegedCacheLock) {
+                cachedBtDumpsysText = ""
+                cachedLogcatCodecKey = ""
+                cachedLogcatCodecSnapshot = null
+                cachedAudioDropStats = BluetoothAudioDropStats()
+            }
         }
 
         val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
@@ -2617,14 +2669,19 @@ class TelemetryCollector(
                                     maxChars = 2_097_152,
                                 )
                             }.getOrDefault("")
-                            if (!closed.get() && dumpOut.isNotBlank()) {
-                                cachedBtDumpsysText = dumpOut
-                                cachedAudioDropStats = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
+                            if (dumpOut.isNotBlank()) {
+                                val parsedDrops = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
                                     dumpsysText = dumpOut,
                                     logcatText = "",
                                     isScoOn = isScoOn,
                                     isLeAudioActive = isLeAudioActive,
                                 )
+                                synchronized(privilegedCacheLock) {
+                                    if (!closed.get() && hasDumpPermission()) {
+                                        cachedBtDumpsysText = dumpOut
+                                        cachedAudioDropStats = parsedDrops
+                                    }
+                                }
                             }
                         } finally {
                             btStackRefreshInFlight = false
@@ -2635,10 +2692,12 @@ class TelemetryCollector(
                 }
             }
         } else {
-            cachedBtDumpsysText = ""
-            cachedLogcatCodecKey = ""
-            cachedLogcatCodecSnapshot = null
-            cachedAudioDropStats = BluetoothAudioDropStats()
+            synchronized(privilegedCacheLock) {
+                cachedBtDumpsysText = ""
+                cachedLogcatCodecKey = ""
+                cachedLogcatCodecSnapshot = null
+                cachedAudioDropStats = BluetoothAudioDropStats()
+            }
         }
 
         // Fallback: if A2DP is active and getCodecStatus is gated by BLUETOOTH_PRIVILEGED, inspect dumpsys output
@@ -2649,8 +2708,12 @@ class TelemetryCollector(
                 cachedLogcatCodecSnapshot
             } else if (combinedSource.isNotBlank()) {
                 val parsed = WirelessTelemetryParsers.parseA2dpLogcatCodec(combinedSource, routeName, audioModeLabel)
-                cachedLogcatCodecKey = cacheKey
-                cachedLogcatCodecSnapshot = parsed
+                synchronized(privilegedCacheLock) {
+                    if (!closed.get() && hasDumpPermission()) {
+                        cachedLogcatCodecKey = cacheKey
+                        cachedLogcatCodecSnapshot = parsed
+                    }
+                }
                 parsed
             } else {
                 null
@@ -2715,7 +2778,7 @@ class TelemetryCollector(
                 communicationModeLabel = audioModeLabel,
                 isBluetoothAudioActive = btOutput != null,
             ),
-            audioDrops = cachedAudioDropStats,
+            audioDrops = if (hasDumpPerm) cachedAudioDropStats else BluetoothAudioDropStats(),
             peripherals = peripherals,
         )
     }
@@ -3017,8 +3080,7 @@ class TelemetryCollector(
 
     @Suppress("DEPRECATION")
     private fun hasGraphicsStatsPermissions(): Boolean {
-        val hasDump = ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
-        if (!hasDump) return false
+        if (!hasDumpPermission()) return false
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.PACKAGE_USAGE_STATS) == PackageManager.PERMISSION_GRANTED) {
             return true
         }
@@ -3048,8 +3110,10 @@ class TelemetryCollector(
         effectiveHz: Float,
     ) {
         if (!hasDump) {
-            lastGfxStatsSampleElapsedMs = 0L
-            vrrAndFrameTracker.clearGraphicsStatsState()
+            synchronized(privilegedCacheLock) {
+                lastGfxStatsSampleElapsedMs = 0L
+                vrrAndFrameTracker.clearGraphicsStatsState()
+            }
             return
         }
         if (closed.get() || gfxStatsRefreshInFlight) return
@@ -3068,15 +3132,17 @@ class TelemetryCollector(
                         maxLines = 45_000,
                         maxChars = 2_097_152,
                     )
-                    if (gen == gfxStatsGeneration) {
-                        val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(output)
-                        if (records.isNotEmpty()) {
-                            val sampleTs = maxOf(nowElapsedMs, SystemClock.elapsedRealtime())
-                            vrrAndFrameTracker.recordGraphicsStatsSample(
-                                nowElapsedMs = sampleTs,
-                                records = records,
-                                effectiveHz = effectiveHz,
-                            )
+                    val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(output)
+                    if (records.isNotEmpty()) {
+                        val sampleTs = maxOf(nowElapsedMs, SystemClock.elapsedRealtime())
+                        synchronized(privilegedCacheLock) {
+                            if (!closed.get() && hasGraphicsStatsPermissions() && gen == gfxStatsGeneration) {
+                                vrrAndFrameTracker.recordGraphicsStatsSample(
+                                    nowElapsedMs = sampleTs,
+                                    records = records,
+                                    effectiveHz = effectiveHz,
+                                )
+                            }
                         }
                     }
                 } catch (_: Throwable) {
@@ -3092,7 +3158,9 @@ class TelemetryCollector(
 
     private fun scheduleUsbDumpsysIfPermitted(hasDump: Boolean, nowElapsedMs: Long) {
         if (!hasDump) {
-            cachedUsbDumpsysText = ""
+            synchronized(privilegedCacheLock) {
+                cachedUsbDumpsysText = ""
+            }
             return
         }
         if (closed.get() || usbDumpsysRefreshInFlight) return
@@ -3128,8 +3196,12 @@ class TelemetryCollector(
                             hasSpace && braceDepth > 0
                         }
                     }
-                    if (!closed.get() && output.isNotBlank()) {
-                        cachedUsbDumpsysText = output
+                    if (output.isNotBlank()) {
+                        synchronized(privilegedCacheLock) {
+                            if (!closed.get() && hasDumpPermission()) {
+                                cachedUsbDumpsysText = output
+                            }
+                        }
                     }
                 } catch (_: Throwable) {
                     // Ignore process sandbox failures
@@ -3144,7 +3216,7 @@ class TelemetryCollector(
 
     private fun readUsbPeripherals(nowElapsedMs: Long): UsbPeripheralTelemetrySnapshot {
         ensureUsbListenersRegistered()
-        val hasDump = ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
+        val hasDump = hasDumpPermission()
         scheduleUsbDumpsysIfPermitted(hasDump, nowElapsedMs)
 
         val dt = nowElapsedMs - lastUsbSampleElapsedMs
@@ -3498,8 +3570,28 @@ class TelemetryCollector(
     }
 
     companion object {
+        internal const val WIFI_DUMPSYS_MAX_CHARS = 65_536
+
         private const val ACTION_A2DP_CODEC_CONFIG_CHANGED =
             "android.bluetooth.a2dp.profile.action.CODEC_CONFIG_CHANGED"
+
+        internal fun appendBoundedLine(sb: StringBuilder, line: String, maxChars: Int): Boolean {
+            val remaining = maxChars - sb.length
+            if (remaining <= 0) return false
+            if (line.length + 1 <= remaining) {
+                sb.append(line).append('\n')
+                return sb.length < maxChars
+            }
+            sb.append(line, 0, remaining)
+            return false
+        }
+
+        internal fun hasUsefulWifiDumpsysMetadata(meta: WifiDumpsysRegMetadata): Boolean =
+            meta.countryAndSource != null ||
+                meta.driver6GhzChannelListSeen ||
+                meta.wifiResConfig6GhzSta != null ||
+                meta.wifiResConfig6GhzSoftAp != null ||
+                meta.mentionsIwlwifi
 
         private val DEFAULT_XE_THROTTLE_REASON_FILES = listOf(
             "reason_pl1",

@@ -91,6 +91,21 @@ class CorewatchUiTest {
     @Test
     fun workbenchTabsAndMiniHudAndCaffeineAndDiagnosticCopyWorkEndToEnd() {
         val app = ApplicationProvider.getApplicationContext<Application>()
+        @Suppress("DEPRECATION")
+        app.sendStickyBroadcast(
+            android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                putExtra(android.os.BatteryManager.EXTRA_LEVEL, 85)
+                putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                putExtra(
+                    android.os.BatteryManager.EXTRA_STATUS,
+                    android.os.BatteryManager.BATTERY_STATUS_CHARGING,
+                )
+                putExtra(
+                    android.os.BatteryManager.EXTRA_PLUGGED,
+                    android.os.BatteryManager.BATTERY_PLUGGED_AC,
+                )
+            },
+        )
         val vm = createViewModel(app)
 
         composeRule.setContent {
@@ -2977,10 +2992,21 @@ class CorewatchUiTest {
                 ),
             )
 
-            // Verify close() clears raw dumpsys buffers too.
+            // Verify close() clears raw dumpsys buffers and GraphicsStats tracker state too.
             org.robolectric.util.ReflectionHelpers.setField(collector, "cachedBtDumpsysText", "stale-bt")
             org.robolectric.util.ReflectionHelpers.setField(collector, "cachedUsbDumpsysText", "stale-usb")
             org.robolectric.util.ReflectionHelpers.setField(collector, "cachedExitInfoDumpText", "stale-exit")
+            val gfxKey = com.droid.corewatch.data.GraphicsStatsKey(10102, "com.example.other", 1L, 100L)
+            collector.vrrAndFrameTracker.recordGraphicsStatsSample(
+                nowElapsedMs = 1_000L,
+                records = listOf(com.droid.corewatch.data.PackageGraphicsStatsRecord(key = gfxKey, totalFrames = 10L)),
+                effectiveHz = 60f,
+            )
+            assertTrue(
+                collector.vrrAndFrameTracker
+                    .snapshotFrames(nowElapsedMs = 1_000L, defaultHz = 60, hasDumpPermission = true)
+                    .isSystemWideGraphicsStats,
+            )
             collector.close()
             assertEquals(
                 "",
@@ -2994,8 +3020,97 @@ class CorewatchUiTest {
                 "",
                 org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedExitInfoDumpText"),
             )
+            assertFalse(
+                collector.vrrAndFrameTracker
+                    .snapshotFrames(nowElapsedMs = 1_000L, defaultHz = 60, hasDumpPermission = true)
+                    .isSystemWideGraphicsStats,
+            )
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun caffeineControllerAndTelemetryCollectorFailClosedWhenBatteryStickyMissingAndRenewWakeLock() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val bm = app.getSystemService(android.os.BatteryManager::class.java)
+        val shadowBm = org.robolectric.Shadows.shadowOf(bm)
+        val nullStickyCtx = object : android.content.ContextWrapper(app) {
+            override fun getApplicationContext(): android.content.Context = this
+
+            override fun registerReceiver(
+                receiver: android.content.BroadcastReceiver?,
+                filter: android.content.IntentFilter?,
+            ): android.content.Intent? =
+                if (receiver == null && filter?.hasAction(android.content.Intent.ACTION_BATTERY_CHANGED) == true) {
+                    null
+                } else {
+                    super.registerReceiver(receiver, filter)
+                }
+        }
+
+        CaffeineController.init(app)
+        try {
+            shadowBm.setIsCharging(false)
+            val activeCfg = CaffeineConfig(duration = CaffeineDuration.Indefinite, activatedAtElapsedMs = 1_000L)
+
+            val failClosedEval = CaffeineController.evaluateCurrent(
+                context = nullStickyCtx,
+                config = activeCfg,
+                nowElapsedMs = 2_000L,
+            )
+            assertTrue(failClosedEval.cutoffTriggered)
+            assertFalse(failClosedEval.isActive)
+
+            val collector = trackCollector(com.droid.corewatch.data.TelemetryCollector(nullStickyCtx))
+            val failClosedSnap = collector.sample(activeCfg, nowElapsedMs = 2_000L)
+            assertEquals(0, failClosedSnap.battery.levelPercent)
+            assertFalse(failClosedSnap.battery.isPluggedIn)
+            assertFalse(failClosedSnap.battery.isCharging)
+            assertTrue(failClosedSnap.caffeineEvaluation.cutoffTriggered)
+            assertFalse(failClosedSnap.caffeineEvaluation.isActive)
+
+            // When sticky broadcast is missing but BatteryManager reports isCharging=true, preserve charging.
+            shadowBm.setIsCharging(true)
+            val chargingEval = CaffeineController.evaluateCurrent(
+                context = nullStickyCtx,
+                config = activeCfg,
+                nowElapsedMs = 3_000L,
+            )
+            assertFalse(chargingEval.cutoffTriggered)
+            assertTrue(chargingEval.isActive)
+
+            val chargingSnap = collector.sample(activeCfg, nowElapsedMs = 3_000L)
+            assertTrue(chargingSnap.battery.isCharging)
+            assertTrue(chargingSnap.caffeineEvaluation.isActive)
+
+            // Verify WakeLock periodic lease renewal every 30 minutes and reset on release.
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false, nowElapsedMs = 1_000L)
+            assertFalse(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(0L, CaffeineController.lastWakeLockAcquireElapsedMsForTesting())
+
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = true, nowElapsedMs = 5_000L)
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(5_000L, CaffeineController.lastWakeLockAcquireElapsedMsForTesting())
+
+            CaffeineController.syncWakeLock(
+                app,
+                shouldKeepAwake = true,
+                nowElapsedMs = 5_000L + 10L * 60_000L,
+            )
+            assertEquals(5_000L, CaffeineController.lastWakeLockAcquireElapsedMsForTesting())
+
+            val renewAtMs = 5_000L + 30L * 60_000L
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = true, nowElapsedMs = renewAtMs)
+            assertTrue(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(renewAtMs, CaffeineController.lastWakeLockAcquireElapsedMsForTesting())
+
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false, nowElapsedMs = renewAtMs + 1_000L)
+            assertFalse(CaffeineController.isWakeLockHeldForTesting())
+            assertEquals(0L, CaffeineController.lastWakeLockAcquireElapsedMsForTesting())
+        } finally {
+            shadowBm.setIsCharging(false)
+            CaffeineController.syncWakeLock(app, shouldKeepAwake = false)
         }
     }
 }

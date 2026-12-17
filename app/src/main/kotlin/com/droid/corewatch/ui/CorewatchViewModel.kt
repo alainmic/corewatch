@@ -191,7 +191,7 @@ class CorewatchViewModel internal constructor(
         val cfg = CaffeineController.config.value
         val snap = collector.sample(cfg, nowElapsedMs)
         if (cleared) return
-        CaffeineController.syncWakeLock(ctx, snap.caffeineEvaluation.isActive)
+        CaffeineController.syncWakeLock(ctx, snap.caffeineEvaluation.isActive, nowElapsedMs)
 
         cpuRing.push(snap.avgCpuUtilizationFraction * 100f)
         snap.gpu.utilizationFraction?.let { gpuRing.push(it * 100f) }
@@ -410,11 +410,17 @@ class CorewatchViewModel internal constructor(
 
     fun triggerWifiScan() {
         viewModelScope.launch(sampleDispatcher) {
-            if (cleared) return@launch
-            val (_, msg) = collector.triggerActiveWifiScan()
-            sampleNow()
+            val msg = triggerWifiScanLocked() ?: return@launch
             _state.update { it.copy(statusBanner = msg) }
         }
+    }
+
+    @Synchronized
+    private fun triggerWifiScanLocked(): String? {
+        if (cleared) return null
+        val (_, msg) = collector.triggerActiveWifiScan()
+        sampleNow()
+        return if (cleared) null else msg
     }
 
     fun selectUsbNode(nodeId: String?) {
@@ -455,14 +461,17 @@ class CorewatchViewModel internal constructor(
     }
 
     fun onPermissionsUpdated() {
-        viewModelScope.launch(sampleDispatcher) {
-            if (cleared) return@launch
-            collector.invalidateGraphicsStatsCache()
-            collector.invalidateWifiCaches()
-            collector.invalidateUsbCaches()
-            collector.invalidateBluetoothCaches()
-            sampleNow()
-        }
+        viewModelScope.launch(sampleDispatcher) { onPermissionsUpdatedLocked() }
+    }
+
+    @Synchronized
+    private fun onPermissionsUpdatedLocked() {
+        if (cleared) return
+        collector.invalidateGraphicsStatsCache()
+        collector.invalidateWifiCaches()
+        collector.invalidateUsbCaches()
+        collector.invalidateBluetoothCaches()
+        sampleNow()
     }
 
     override fun onCleared() {

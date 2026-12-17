@@ -30,11 +30,13 @@ object CaffeineController {
     private const val KEY_AUTO_EXT_DISPLAY = "auto_ext_display"
     private const val KEY_LOW_BATT_CUTOFF = "low_batt_cutoff"
     private const val MAX_WAKELOCK_HOLD_MS = 4L * 60L * 60_000L // 4-hour bounded lease renewed on tick
+    private const val WAKELOCK_RENEW_INTERVAL_MS = 30L * 60_000L
 
     private val _config = MutableStateFlow(CaffeineConfig())
     val config: StateFlow<CaffeineConfig> = _config.asStateFlow()
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var lastWakeLockAcquireElapsedMs: Long = 0L
     private var initializedAppHashCode: Int = 0
 
     @Synchronized
@@ -45,6 +47,7 @@ object CaffeineController {
         initializedAppHashCode = hash
         wakeLock?.let { runCatching { if (it.isHeld) it.release() } }
         wakeLock = null
+        lastWakeLockAcquireElapsedMs = 0L
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _config.value = CaffeineConfig(
             duration = CaffeineDuration.Off,
@@ -101,15 +104,19 @@ object CaffeineController {
         val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
         val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100)?.takeIf { it > 0 } ?: 100
         val batteryPercent = if (level >= 0) {
-            ((level * 100f) / scale).toInt()
+            ((level * 100f) / scale).toInt().coerceIn(0, 100)
         } else {
-            bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)?.takeIf { it in 1..100 } ?: 85
+            runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) }
+                .getOrNull()
+                ?.takeIf { it in 0..100 } ?: 0
         }
         val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
             ?: BatteryManager.BATTERY_STATUS_UNKNOWN
-        val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 1
+        val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val isPluggedIn = plugged != 0
-        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING || isPluggedIn
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            isPluggedIn ||
+            (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
         val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val externalDisplayCount = runCatching {
             dm?.displays?.count { it.displayId != Display.DEFAULT_DISPLAY } ?: 0
@@ -125,9 +132,16 @@ object CaffeineController {
 
     internal fun isWakeLockHeldForTesting(): Boolean = synchronized(this) { wakeLock?.isHeld == true }
 
+    internal fun lastWakeLockAcquireElapsedMsForTesting(): Long =
+        synchronized(this) { lastWakeLockAcquireElapsedMs }
+
     /** Synchronizes the system partial wake lock with the evaluated [shouldKeepAwake] state. */
     @Synchronized
-    fun syncWakeLock(context: Context, shouldKeepAwake: Boolean) {
+    fun syncWakeLock(
+        context: Context,
+        shouldKeepAwake: Boolean,
+        nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+    ) {
         try {
             val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
             if (shouldKeepAwake) {
@@ -135,11 +149,17 @@ object CaffeineController {
                     PowerManager.PARTIAL_WAKE_LOCK,
                     "Corewatch:CaffeineKeepAwake",
                 ).apply { setReferenceCounted(false) }.also { wakeLock = it }
-                if (!lock.isHeld) {
+                val elapsedSinceAcquire = nowElapsedMs - lastWakeLockAcquireElapsedMs
+                if (!lock.isHeld ||
+                    elapsedSinceAcquire >= WAKELOCK_RENEW_INTERVAL_MS ||
+                    elapsedSinceAcquire < 0L
+                ) {
                     lock.acquire(MAX_WAKELOCK_HOLD_MS)
+                    lastWakeLockAcquireElapsedMs = nowElapsedMs
                 }
             } else {
                 wakeLock?.let { if (it.isHeld) it.release() }
+                lastWakeLockAcquireElapsedMs = 0L
             }
         } catch (_: Exception) {
         }

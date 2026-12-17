@@ -160,10 +160,10 @@ static int cw_is_intel_vpu_fd(int fd) {
 JNIEXPORT jstring JNICALL
 Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
     JNIEnv *env,
-    jobject thiz,
+    jclass clazz,
     jstring pathJstr
 ) {
-    (void)thiz;
+    (void)clazz;
     if (pathJstr == NULL) return NULL;
     const char *path = (*env)->GetStringUTFChars(env, pathJstr, NULL);
     if (path == NULL) return NULL;
@@ -262,11 +262,11 @@ static int cw_drain_metric_streamer_locked(uint64_t *outDpu, uint64_t *outNce) {
 JNIEXPORT jlongArray JNICALL
 Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
     JNIEnv *env,
-    jobject thiz,
+    jclass clazz,
     jstring pathJstr,
     jboolean heartbeatOnly
 ) {
-    (void)thiz;
+    (void)clazz;
     if (pathJstr == NULL) return NULL;
     const char *path = (*env)->GetStringUTFChars(env, pathJstr, NULL);
     if (path == NULL) return NULL;
@@ -445,10 +445,10 @@ static const char *cw_connector_type_name(uint32_t type) {
 JNIEXPORT jstring JNICALL
 Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
     JNIEnv *env,
-    jobject thiz,
+    jclass clazz,
     jstring pathJstr
 ) {
-    (void)thiz;
+    (void)clazz;
     if (pathJstr == NULL) return NULL;
     const char *path = (*env)->GetStringUTFChars(env, pathJstr, NULL);
     if (path == NULL) return NULL;
@@ -484,7 +484,8 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
         return NULL;
     }
 
-    int anyCrtcVrrEnabled = 0;
+    int crtcVrrEnabled[32];
+    memset(crtcVrrEnabled, 0, sizeof(crtcVrrEnabled));
     for (uint32_t i = 0; i < res.count_crtcs && i < 32; i++) {
         struct drm_mode_obj_get_properties props;
         memset(&props, 0, sizeof(props));
@@ -504,7 +505,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
                     if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &pr) == 0) {
                         pr.name[sizeof(pr.name) - 1] = '\0';
                         if (strcmp(pr.name, "VRR_ENABLED") == 0 && pvals[j] != 0) {
-                            anyCrtcVrrEnabled = 1;
+                            crtcVrrEnabled[i] = 1;
                         }
                     }
                 }
@@ -553,6 +554,21 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
             }
         }
 
+        int connVrrEnabled = 0;
+        if (vrrCapable != 0 && conn.encoder_id != 0) {
+            struct drm_mode_get_encoder enc;
+            memset(&enc, 0, sizeof(enc));
+            enc.encoder_id = conn.encoder_id;
+            if (ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) == 0 && enc.crtc_id != 0) {
+                for (uint32_t k = 0; k < res.count_crtcs && k < 32; k++) {
+                    if (crtc_ids[k] == enc.crtc_id) {
+                        connVrrEnabled = crtcVrrEnabled[k];
+                        break;
+                    }
+                }
+            }
+        }
+
         char entry[128];
         int n = snprintf(
             entry,
@@ -562,7 +578,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
             cw_connector_type_name(conn.connector_type),
             conn.connector_type_id,
             vrrCapable,
-            anyCrtcVrrEnabled,
+            connVrrEnabled,
             maxBpc,
             conn.mm_width,
             conn.mm_height

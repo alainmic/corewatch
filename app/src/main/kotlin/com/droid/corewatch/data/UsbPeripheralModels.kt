@@ -1188,6 +1188,7 @@ object UsbPeripheralParsers {
         return count
     }
 
+    private const val MAX_UNREADABLE_USB_ATTR_PATHS = 2048
     private val unreadableUsbAttrPaths: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
     private fun readSmallAttr(dir: File, name: String): String? {
@@ -1202,7 +1203,9 @@ object UsbPeripheralParsers {
             }
         } catch (t: Throwable) {
             if (TelemetryCollector.isPermissionFailure(t)) {
-                unreadableUsbAttrPaths += pathKey
+                if (unreadableUsbAttrPaths.size < MAX_UNREADABLE_USB_ATTR_PATHS) {
+                    unreadableUsbAttrPaths += pathKey
+                }
             }
             null
         }

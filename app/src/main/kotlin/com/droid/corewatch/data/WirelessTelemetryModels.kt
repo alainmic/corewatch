@@ -1520,12 +1520,13 @@ object WirelessTelemetryParsers {
     private val POSSESSIVE_PREFIX_REGEX = Regex("^[A-Za-z0-9_\\-]+['\u2019]s\\s+", RegexOption.IGNORE_CASE)
     private val PROTOTYPE_TAG_REGEX = Regex("\\b(EVT|DVT|PVT|PROTO)[0-9.]*\\b", RegexOption.IGNORE_CASE)
     private val AIDL_CODEC_REGEX = Regex(
-        "CodecConfiguration\\{codecType:\\s*([A-Za-z0-9_]+),\\s*encodedAudioBitrate:\\s*(\\d+),\\s*peerMtu:\\s*(\\d+).*?sampleRateHz:\\s*(\\d+),\\s*channelMode:\\s*([A-Za-z0-9_]+).*?bitsPerSample:\\s*(\\d+)",
+        "CodecConfiguration\\{codecType:\\s*([A-Za-z0-9_]+),\\s*encodedAudioBitrate:\\s*(\\d+),\\s*peerMtu:\\s*(\\d+)[^}\\r\\n]{0,256}?sampleRateHz:\\s*(\\d+),\\s*channelMode:\\s*([A-Za-z0-9_]+)[^}\\r\\n]{0,256}?bitsPerSample:\\s*(\\d+)",
     )
     private val STATE_MACHINE_CODEC_REGEX = Regex(
         "mCodecConfig:\\s*\\{codecName:([A-Za-z0-9_\\-]+),mCodecType:(\\d+),mCodecPriority:\\d+,mSampleRate:0x[0-9a-fA-F]+\\((\\d+)\\),mBitsPerSample:0x[0-9a-fA-F]+\\((\\d+)\\),mChannelMode:0x[0-9a-fA-F]+\\(([A-Za-z0-9_|]+)\\),mCodecSpecific1:(-?\\d+)",
     )
-    private val SELECTABLE_CAP_REGEX = Regex("mCodecsSelectableCapabilities:\\s*\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL)
+    private const val SELECTABLE_CAP_MARKER = "mCodecsSelectableCapabilities:"
+    private const val MAX_SELECTABLE_CAP_SCAN_CHARS = 8_192
     private val CODEC_NAME_FIELD_REGEX = Regex("codecName:([A-Za-z0-9_\\-]+)")
     private val EFFECTIVE_MTU_REGEX = Regex("Effective MTU:\\s*(\\d+)")
     private val SBC_BITPOOL_REGEX = Regex("SBC Bitpool \\(min/max\\)\\s*:\\s*(\\d+)\\s*/\\s*(\\d+)")
@@ -1556,6 +1557,45 @@ object WirelessTelemetryParsers {
     private val LOG_SCO_UNRECEIVED_REGEX = Regex("rx_unreceived_packets[:=]\\s*(\\d+)")
     private val LOG_ISO_FLUSHED_REGEX = Regex("tx_flushed_packets[:=]\\s*(\\d+)")
 
+    private fun extractSelectableCodecsSummary(text: String): String? {
+        val len = text.length
+        var searchFrom = 0
+        var cachedCloseIdx = -1
+        var result: String? = null
+        while (searchFrom < len) {
+            val markerIdx = text.indexOf(SELECTABLE_CAP_MARKER, searchFrom)
+            if (markerIdx < 0) break
+            var bracketStart = markerIdx + SELECTABLE_CAP_MARKER.length
+            while (bracketStart < len && text[bracketStart].isWhitespace()) {
+                bracketStart++
+            }
+            if (bracketStart >= len || text[bracketStart] != '[') {
+                searchFrom = bracketStart
+                continue
+            }
+            val contentStart = bracketStart + 1
+            if (cachedCloseIdx < contentStart) {
+                cachedCloseIdx = text.indexOf(']', contentStart)
+                if (cachedCloseIdx < 0) break
+            }
+            val searchEnd = minOf(len, contentStart + MAX_SELECTABLE_CAP_SCAN_CHARS)
+            if (cachedCloseIdx > searchEnd) {
+                searchFrom = contentStart
+                continue
+            }
+            val slice = text.substring(contentStart, cachedCloseIdx)
+            val names = CODEC_NAME_FIELD_REGEX.findAll(slice)
+                .map { it.groupValues[1] }
+                .distinct()
+                .toList()
+            if (names.isNotEmpty()) {
+                result = names.joinToString(", ")
+            }
+            searchFrom = cachedCloseIdx + 1
+        }
+        return result
+    }
+
     /**
      * Parses `bluetooth-a2dp-aidl`, `A2dpService`, and `dumpsys bluetooth_manager` lines when
      * `BluetoothA2dp.getCodecStatus` is gated by `BLUETOOTH_PRIVILEGED` on Android 15/16.
@@ -1571,7 +1611,6 @@ object WirelessTelemetryParsers {
         var bitsLabel = "16-bit"
         var channelLabel = "Stereo"
         var bitrateLabel = "328 kbps (SBC)"
-        var selectableSummary: String? = null
         var effectiveMtu = 0
         var sbcBitpoolMax = 0
 
@@ -1615,15 +1654,6 @@ object WirelessTelemetryParsers {
                     bitrateLabel = formatBluetoothBitrateQuality(cType, spec1)
                 }
             }
-            SELECTABLE_CAP_REGEX.find(line)?.let { m ->
-                val names = CODEC_NAME_FIELD_REGEX.findAll(m.groupValues[1])
-                    .map { it.groupValues[1] }
-                    .distinct()
-                    .toList()
-                if (names.isNotEmpty()) {
-                    selectableSummary = names.joinToString(", ")
-                }
-            }
             EFFECTIVE_MTU_REGEX.find(line)?.let { m ->
                 effectiveMtu = m.groupValues[1].toIntOrNull() ?: effectiveMtu
             }
@@ -1631,17 +1661,7 @@ object WirelessTelemetryParsers {
                 sbcBitpoolMax = m.groupValues[2].toIntOrNull() ?: sbcBitpoolMax
             }
         }
-        if (selectableSummary == null) {
-            SELECTABLE_CAP_REGEX.find(logText)?.let { m ->
-                val names = CODEC_NAME_FIELD_REGEX.findAll(m.groupValues[1])
-                    .map { it.groupValues[1] }
-                    .distinct()
-                    .toList()
-                if (names.isNotEmpty()) {
-                    selectableSummary = names.joinToString(", ")
-                }
-            }
-        }
+        val selectableSummary = extractSelectableCodecsSummary(logText)
         val resolvedCodec = codecName ?: return null
         if (!bitrateLabel.contains("MTU") && effectiveMtu > 0) {
             bitrateLabel = if (resolvedCodec == "SBC" && sbcBitpoolMax > 0) {

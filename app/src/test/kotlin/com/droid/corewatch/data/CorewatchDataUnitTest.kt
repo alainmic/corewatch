@@ -2284,4 +2284,96 @@ class CorewatchDataUnitTest {
             WirelessTelemetryParsers.parseBluetoothAudioDropStats("", "").sourceLabel,
         )
     }
+
+    @Test
+    fun parseA2dpLogcatCodecHandlesAdversarialRepeatedInputsInLinearTime() {
+        val unclosedSelectable = "mCodecsSelectableCapabilities:[".repeat(20_000)
+        val startUnclosedNs = System.nanoTime()
+        assertNull(
+            WirelessTelemetryParsers.parseA2dpLogcatCodec(
+                logText = unclosedSelectable,
+                activeRouteLabel = "Bluetooth A2DP",
+                communicationModeLabel = "Normal (Media)",
+            ),
+        )
+        assertNull(
+            WirelessTelemetryParsers.parseA2dpLogcatCodec(
+                logText = "$unclosedSelectable]",
+                activeRouteLabel = "Bluetooth A2DP",
+                communicationModeLabel = "Normal (Media)",
+            ),
+        )
+        val repeatedPartialAidl =
+            "CodecConfiguration{codecType: SBC, encodedAudioBitrate: 243000, peerMtu: 663, isScmstEnabled: false, "
+                .repeat(5_000)
+        assertNull(
+            WirelessTelemetryParsers.parseA2dpLogcatCodec(
+                logText = repeatedPartialAidl,
+                activeRouteLabel = "Bluetooth A2DP",
+                communicationModeLabel = "Normal (Media)",
+            ),
+        )
+        val elapsedMs = (System.nanoTime() - startUnclosedNs) / 1_000_000L
+        assertTrue("Expected linear-time parsing (< 5000 ms), took ${elapsedMs} ms", elapsedMs < 5_000L)
+
+        // Multi-line mCodecsSelectableCapabilities continues to parse accurately.
+        val multilineCodec = WirelessTelemetryParsers.parseA2dpLogcatCodec(
+            logText = """
+                mCodecConfig: {codecName:LDAC,mCodecType:4,mCodecPriority:1000,mSampleRate:0x4(96000),mBitsPerSample:0x4(24),mChannelMode:0x2(STEREO),mCodecSpecific1:1000}
+                mCodecsSelectableCapabilities: [
+                  {codecName:LDAC},
+                  {codecName:AAC},
+                  {codecName:SBC}
+                ]
+            """.trimIndent(),
+            activeRouteLabel = "Bluetooth A2DP",
+            communicationModeLabel = "Normal (Media)",
+        )
+        assertNotNull(multilineCodec)
+        assertEquals("LDAC", multilineCodec!!.activeCodecName)
+        assertEquals("LDAC, AAC, SBC", multilineCodec.selectableCodecsSummary)
+    }
+
+    @Test
+    fun wifiDumpsysLineFilterPreserves6GhzAndIwlwifiMetadataAfterChattyCountryCodePrefix() {
+        val lines = buildList {
+            repeat(500) { idx ->
+                add("2026-12-17 12:00:00.$idx WifiCountryCode: verbose CountryCode trace entry $idx " + "x".repeat(120))
+            }
+            repeat(200) { idx ->
+                add("2026-12-17 12:00:01.$idx ActiveModeWarden: mCountryCodeFromDriverUS event=$idx " + "y".repeat(120))
+            }
+            repeat(50) { idx ->
+                add("2026-12-17 12:00:02.$idx WifiHal: iwlwifi firmware frame $idx " + "z".repeat(120))
+            }
+            add("WifiCountryCode:")
+            add("  mDriverCountryCode: CA")
+            add("ActiveModeWarden:")
+            add("  SupportedChannelListIn24g[2412] SupportedChannelListIn5g[5180] SupportedChannelListIn6g[] mCountryCodeFromDriverCA")
+            add("WifiResourceCache:")
+            add("  Resource Name: config_wifi6ghzSupport, value: false")
+            add("  Resource Name: config_wifiSoftap6ghzSupported, value: true")
+        }
+
+        val filter = TelemetryCollector.WifiDumpsysLineFilter(TelemetryCollector.WIFI_DUMPSYS_MAX_CHARS)
+        val sb = StringBuilder()
+        for (line in lines) {
+            assertTrue(filter.accept(line, sb))
+        }
+        assertTrue(sb.length < TelemetryCollector.WIFI_DUMPSYS_MAX_CHARS)
+
+        val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(sb.toString())
+        assertEquals("CA" to "Driver RegDomain (dumpsys)", parsed.countryAndSource)
+        assertTrue(parsed.driver6GhzChannelListSeen)
+        assertTrue(parsed.driver6GhzChannelListEmpty)
+        assertEquals(false, parsed.wifiResConfig6GhzSta)
+        assertEquals(true, parsed.wifiResConfig6GhzSoftAp)
+        assertTrue(parsed.mentionsIwlwifi)
+        assertTrue(TelemetryCollector.hasUsefulWifiDumpsysMetadata(parsed))
+
+        val iwlwifiOnly = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata("WifiModule: iwlwifi 0000:00:14.3\n")
+        assertTrue(iwlwifiOnly.mentionsIwlwifi)
+        assertTrue(TelemetryCollector.hasUsefulWifiDumpsysMetadata(iwlwifiOnly))
+        assertFalse(TelemetryCollector.hasUsefulWifiDumpsysMetadata(WifiDumpsysRegMetadata()))
+    }
 }
