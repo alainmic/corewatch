@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
 
@@ -65,6 +66,87 @@ struct cw_drm_ivpu_metric_streamer_stop {
 #define CW_DRM_IVPU_PARAM_ENGINE_HEARTBEAT 9
 #define CW_DRM_IVPU_PARAM_TILE_CONFIG     11
 
+#define CW_DEV_DRM_OR_ACCEL 0
+#define CW_DEV_ACCEL_ONLY   1
+#define CW_DEV_DRI_ONLY     2
+
+static int cw_has_digits_only(const char *s) {
+    if (s == NULL || *s == '\0') return 0;
+    for (const char *p = s; *p != '\0'; p++) {
+        if (*p < '0' || *p > '9') return 0;
+    }
+    return 1;
+}
+
+static int cw_is_allowed_dev_path(const char *path, int mode) {
+    if (path == NULL) return 0;
+    size_t len = strnlen(path, 128);
+    if (len == 0 || len >= 128) return 0;
+    if (mode == CW_DEV_ACCEL_ONLY || mode == CW_DEV_DRM_OR_ACCEL) {
+        if (strncmp(path, "/dev/accel/accel", 16) == 0 && cw_has_digits_only(path + 16)) return 1;
+        if (strncmp(path, "/dev/accel", 10) == 0 && cw_has_digits_only(path + 10)) return 1;
+    }
+    if (mode == CW_DEV_DRI_ONLY || mode == CW_DEV_DRM_OR_ACCEL) {
+        if (strncmp(path, "/dev/dri/card", 13) == 0 && cw_has_digits_only(path + 13)) return 1;
+        if (strncmp(path, "/dev/dri/renderD", 16) == 0 && cw_has_digits_only(path + 16)) return 1;
+    }
+    return 0;
+}
+
+static int cw_open_dev_char(const char *path, int mode) {
+    if (!cw_is_allowed_dev_path(path, mode)) return -1;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static int cw_query_drm_version_fd(
+    int fd,
+    char *name,
+    size_t nameCap,
+    char *desc,
+    size_t descCap,
+    int *major,
+    int *minor,
+    int *patch
+) {
+    char date[64];
+    memset(name, 0, nameCap);
+    memset(date, 0, sizeof(date));
+    memset(desc, 0, descCap);
+
+    struct cw_drm_version ver;
+    memset(&ver, 0, sizeof(ver));
+    ver.name_len = nameCap - 1;
+    ver.name = name;
+    ver.date_len = sizeof(date) - 1;
+    ver.date = date;
+    ver.desc_len = descCap - 1;
+    ver.desc = desc;
+
+    if (ioctl(fd, CW_DRM_IOCTL_VERSION, &ver) != 0) {
+        return 0;
+    }
+    name[nameCap - 1] = '\0';
+    desc[descCap - 1] = '\0';
+    if (major != NULL) *major = ver.version_major;
+    if (minor != NULL) *minor = ver.version_minor;
+    if (patch != NULL) *patch = ver.version_patchlevel;
+    return 1;
+}
+
+static int cw_is_intel_vpu_fd(int fd) {
+    char name[64];
+    char desc[128];
+    return cw_query_drm_version_fd(fd, name, sizeof(name), desc, sizeof(desc), NULL, NULL, NULL) &&
+           strcmp(name, "intel_vpu") == 0;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
     JNIEnv *env,
@@ -76,31 +158,20 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
     const char *path = (*env)->GetStringUTFChars(env, pathJstr, NULL);
     if (path == NULL) return NULL;
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = cw_open_dev_char(path, CW_DEV_DRM_OR_ACCEL);
     (*env)->ReleaseStringUTFChars(env, pathJstr, path);
     if (fd < 0) {
         return NULL;
     }
 
     char name[64];
-    char date[64];
     char desc[128];
-    memset(name, 0, sizeof(name));
-    memset(date, 0, sizeof(date));
-    memset(desc, 0, sizeof(desc));
-
-    struct cw_drm_version ver;
-    memset(&ver, 0, sizeof(ver));
-    ver.name_len = sizeof(name) - 1;
-    ver.name = name;
-    ver.date_len = sizeof(date) - 1;
-    ver.date = date;
-    ver.desc_len = sizeof(desc) - 1;
-    ver.desc = desc;
-
-    int rc = ioctl(fd, CW_DRM_IOCTL_VERSION, &ver);
+    int major = 0;
+    int minor = 0;
+    int patch = 0;
+    int ok = cw_query_drm_version_fd(fd, name, sizeof(name), desc, sizeof(desc), &major, &minor, &patch);
     close(fd);
-    if (rc != 0) {
+    if (!ok) {
         return NULL;
     }
 
@@ -111,15 +182,16 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmVersion(
         "%s|%s|%d.%d.%d",
         name,
         desc,
-        ver.version_major,
-        ver.version_minor,
-        ver.version_patchlevel
+        major,
+        minor,
+        patch
     );
     return (*env)->NewStringUTF(env, formatted);
 }
 
 static pthread_mutex_t g_msMutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_msFd = -1;
+static char g_msPath[128] = {0};
 static uint64_t g_curStreamDpuRaw = 0;
 static uint64_t g_curStreamNceRaw = 0;
 static int g_idleStreamPolls = 0;
@@ -132,9 +204,11 @@ static void cw_close_metric_streamer_locked(void) {
         close(g_msFd);
         g_msFd = -1;
     }
+    g_msPath[0] = '\0';
     g_curStreamDpuRaw = 0;
     g_curStreamNceRaw = 0;
     g_idleStreamPolls = 0;
+    g_suspendedAtContexts = 0;
 }
 
 static int cw_drain_metric_streamer_locked(uint64_t *outDpu, uint64_t *outNce) {
@@ -185,13 +259,21 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
     if (path == NULL) return NULL;
 
     char pathBuf[128];
-    snprintf(pathBuf, sizeof(pathBuf), "%s", path);
+    size_t pathLen = strnlen(path, sizeof(pathBuf));
+    if (pathLen == 0 || pathLen >= sizeof(pathBuf)) {
+        (*env)->ReleaseStringUTFChars(env, pathJstr, path);
+        return NULL;
+    }
+    memcpy(pathBuf, path, pathLen + 1);
     (*env)->ReleaseStringUTFChars(env, pathJstr, path);
 
-    int fd = open(pathBuf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) {
+    int fd = cw_open_dev_char(pathBuf, CW_DEV_ACCEL_ONLY);
+    if (fd < 0 || !cw_is_intel_vpu_fd(fd)) {
+        if (fd >= 0) close(fd);
         pthread_mutex_lock(&g_msMutex);
-        cw_close_metric_streamer_locked();
+        if (g_msFd >= 0 && strcmp(g_msPath, pathBuf) == 0) {
+            cw_close_metric_streamer_locked();
+        }
         pthread_mutex_unlock(&g_msMutex);
         return NULL;
     }
@@ -203,6 +285,9 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
     out[10] = 0;
 
     pthread_mutex_lock(&g_msMutex);
+    if (g_msFd >= 0 && strcmp(g_msPath, pathBuf) != 0) {
+        cw_close_metric_streamer_locked();
+    }
     struct cw_drm_ivpu_param ctx = { .param = CW_DRM_IVPU_PARAM_CONTEXT_ID, .index = 0, .value = 0 };
     int ctxOk = (ioctl(fd, CW_DRM_IOCTL_IVPU_GET_PARAM, &ctx) == 0);
     /* Subtract our probe fd (2) plus our persistent metric streamer fd (1) if currently open. */
@@ -229,7 +314,11 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
         } else {
             g_suspendedAtContexts = 0;
             if (g_msFd < 0) {
-                g_msFd = open(pathBuf, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+                g_msFd = cw_open_dev_char(pathBuf, CW_DEV_ACCEL_ONLY);
+                if (g_msFd >= 0 && !cw_is_intel_vpu_fd(g_msFd)) {
+                    close(g_msFd);
+                    g_msFd = -1;
+                }
                 if (g_msFd >= 0) {
                     struct cw_drm_ivpu_metric_streamer_start st;
                     memset(&st, 0, sizeof(st));
@@ -237,6 +326,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
                     st.sampling_period_ns = 4000000ULL;
                     st.read_period_samples = 1;
                     if (ioctl(g_msFd, CW_DRM_IOCTL_IVPU_METRIC_STREAMER_START, &st) == 0) {
+                        memcpy(g_msPath, pathBuf, pathLen + 1);
                         g_curStreamDpuRaw = 0;
                         g_curStreamNceRaw = 0;
                         g_idleStreamPolls = 0;
@@ -299,6 +389,9 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
         }
         if (!anyOk) {
             close(fd);
+            pthread_mutex_lock(&g_msMutex);
+            cw_close_metric_streamer_locked();
+            pthread_mutex_unlock(&g_msMutex);
             return NULL;
         }
     }
@@ -309,6 +402,18 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
         (*env)->SetLongArrayRegion(env, arr, 0, 11, out);
     }
     return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_droid_corewatch_data_AccelIoctlBridge_nativeCloseMetricStreamer(
+    JNIEnv *env,
+    jclass clazz
+) {
+    (void)env;
+    (void)clazz;
+    pthread_mutex_lock(&g_msMutex);
+    cw_close_metric_streamer_locked();
+    pthread_mutex_unlock(&g_msMutex);
 }
 
 static const char *cw_connector_type_name(uint32_t type) {
@@ -335,7 +440,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
     const char *path = (*env)->GetStringUTFChars(env, pathJstr, NULL);
     if (path == NULL) return NULL;
 
-    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    int fd = cw_open_dev_char(path, CW_DEV_DRI_ONLY);
     (*env)->ReleaseStringUTFChars(env, pathJstr, path);
     if (fd < 0) {
         return NULL;
@@ -379,11 +484,12 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
             props.props_ptr = (uint64_t)(uintptr_t)pids;
             props.prop_values_ptr = (uint64_t)(uintptr_t)pvals;
             if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) == 0) {
-                for (uint32_t j = 0; j < props.count_props; j++) {
+                for (uint32_t j = 0; j < props.count_props && j < 64; j++) {
                     struct drm_mode_get_property pr;
                     memset(&pr, 0, sizeof(pr));
                     pr.prop_id = pids[j];
                     if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &pr) == 0) {
+                        pr.name[sizeof(pr.name) - 1] = '\0';
                         if (strcmp(pr.name, "VRR_ENABLED") == 0 && pvals[j] != 0) {
                             anyCrtcVrrEnabled = 1;
                         }
@@ -418,11 +524,12 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
             props.props_ptr = (uint64_t)(uintptr_t)pids;
             props.prop_values_ptr = (uint64_t)(uintptr_t)pvals;
             if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) == 0) {
-                for (uint32_t j = 0; j < props.count_props; j++) {
+                for (uint32_t j = 0; j < props.count_props && j < 64; j++) {
                     struct drm_mode_get_property pr;
                     memset(&pr, 0, sizeof(pr));
                     pr.prop_id = pids[j];
                     if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &pr) == 0) {
+                        pr.name[sizeof(pr.name) - 1] = '\0';
                         if (strcmp(pr.name, "vrr_capable") == 0) {
                             vrrCapable = (pvals[j] != 0) ? 1 : 0;
                         } else if (strcmp(pr.name, "max bpc") == 0 && pvals[j] >= 6 && pvals[j] <= 16) {
@@ -447,7 +554,7 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryDrmConnectors(
             conn.mm_width,
             conn.mm_height
         );
-        if (n > 0 && outLen + (size_t)n < sizeof(outBuf) - 1) {
+        if (n > 0 && n < (int)sizeof(entry) && outLen + (size_t)n < sizeof(outBuf) - 1) {
             memcpy(outBuf + outLen, entry, (size_t)n);
             outLen += (size_t)n;
             outBuf[outLen] = '\0';

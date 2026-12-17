@@ -2088,12 +2088,11 @@ class CorewatchUiTest {
             assertEquals("Off", deniedBtOff.bluetooth.connectionStateLabel)
             assertEquals(0.40f, deniedBtOff.gpu.utilizationFraction!!, 0.02f)
 
-            // Grant BLUETOOTH_CONNECT, DUMP, READ_LOGS, ACCESS_FINE_LOCATION, NEARBY_WIFI_DEVICES
+            // Grant BLUETOOTH_CONNECT, DUMP, ACCESS_FINE_LOCATION, NEARBY_WIFI_DEVICES
             shadowAdapter.setEnabled(true)
             shadowApp.grantPermissions(
                 android.Manifest.permission.BLUETOOTH_CONNECT,
                 android.Manifest.permission.DUMP,
-                android.Manifest.permission.READ_LOGS,
                 android.Manifest.permission.ACCESS_FINE_LOCATION,
                 android.Manifest.permission.NEARBY_WIFI_DEVICES,
                 android.Manifest.permission.PACKAGE_USAGE_STATS,
@@ -2105,7 +2104,7 @@ class CorewatchUiTest {
             collectorI915.sample(CaffeineConfig(), nowElapsedMs = 5_000L)
             org.robolectric.util.ReflectionHelpers.setField(
                 collectorI915,
-                "cachedBtLogcatText",
+                "cachedBtDumpsysText",
                 "mCodecConfig: {codecName:LDAC,mCodecType:4,mCodecPriority:1000,mSampleRate:0x4(96000),mBitsPerSample:0x4(24),mChannelMode:0x2(STEREO),mCodecSpecific1:1000}\n" +
                     "mCodecsSelectableCapabilities: [{codecName:LDAC},{codecName:AAC},{codecName:SBC}]",
             )
@@ -2377,7 +2376,7 @@ class CorewatchUiTest {
             }
             org.robolectric.util.ReflectionHelpers.setField(
                 collector,
-                "cachedBtLogcatText",
+                "cachedBtDumpsysText",
                 "mCodecConfig: {codecName:LDAC,mCodecType:4,mCodecPriority:1000,mSampleRate:0x4(96000),mBitsPerSample:0x4(24),mChannelMode:0x2(STEREO),mCodecSpecific1:1000}",
             )
 
@@ -2626,5 +2625,94 @@ class CorewatchUiTest {
         } finally {
             tempRoot.deleteRecursively()
         }
+    }
+
+    @Test
+    fun telemetryCollectorPropagatesPackageNameGuardsIvpuDriverAndClosesCleanly() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val customPkg = "com.example.corewatch.custom"
+        val wrappedCtx = object : android.content.ContextWrapper(app) {
+            override fun getPackageName(): String = customPkg
+        }
+        val collector = com.droid.corewatch.data.TelemetryCollector(wrappedCtx)
+        try {
+            val selfKey = com.droid.corewatch.data.GraphicsStatsKey(10101, customPkg, 1L, 100L)
+            val otherKey = com.droid.corewatch.data.GraphicsStatsKey(10102, "com.example.other", 1L, 100L)
+            collector.vrrAndFrameTracker.recordGraphicsStatsSample(
+                nowElapsedMs = 1_000L,
+                records = listOf(
+                    com.droid.corewatch.data.PackageGraphicsStatsRecord(key = selfKey, totalFrames = 10L),
+                    com.droid.corewatch.data.PackageGraphicsStatsRecord(key = otherKey, totalFrames = 10L),
+                ),
+                effectiveHz = 60f,
+            )
+            collector.vrrAndFrameTracker.recordGraphicsStatsSample(
+                nowElapsedMs = 2_000L,
+                records = listOf(
+                    com.droid.corewatch.data.PackageGraphicsStatsRecord(key = selfKey, totalFrames = 60L),
+                    com.droid.corewatch.data.PackageGraphicsStatsRecord(key = otherKey, totalFrames = 30L),
+                ),
+                effectiveHz = 60f,
+            )
+            val snap = collector.vrrAndFrameTracker.snapshotFrames(nowElapsedMs = 2_000L, defaultHz = 60, hasDumpPermission = true)
+            assertEquals(20, snap.evaluatedFrames5m)
+
+            // Non-intel_vpu accel driver must never trigger IVPU private ioctl queries.
+            var ivpuCalled = false
+            com.droid.corewatch.data.AccelIoctlBridge.testDrmVersionProvider = { "qaic|Qualcomm Cloud AI|1.0.0" }
+            com.droid.corewatch.data.AccelIoctlBridge.testIvpuParamsProvider = { _, _ ->
+                ivpuCalled = true
+                longArrayOf(1, 2, 3, 4, 5, 6, 7)
+            }
+            try {
+                collector.sample(com.droid.corewatch.data.CaffeineConfig(), nowElapsedMs = 3_000L)
+                assertFalse(ivpuCalled)
+            } finally {
+                com.droid.corewatch.data.AccelIoctlBridge.testDrmVersionProvider = null
+                com.droid.corewatch.data.AccelIoctlBridge.testIvpuParamsProvider = null
+            }
+        } finally {
+            collector.close()
+            collector.close()
+        }
+        for (field in listOf("btStackExecutor", "graphicsStatsExecutor", "systemDumpExecutor", "processWatchdog")) {
+            val exec = org.robolectric.util.ReflectionHelpers.getField<java.util.concurrent.ExecutorService>(
+                collector,
+                field,
+            )
+            assertTrue("Expected $field to be shut down", exec.isShutdown)
+        }
+    }
+
+    @Test
+    fun adbGrantCommandUsesActivePackageName() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = CorewatchViewModel(app)
+        val customPkg = "com.example.corewatch.custom"
+        val wrappedCtx = object : android.content.ContextWrapper(app) {
+            override fun getPackageName(): String = customPkg
+        }
+        vm.setSnapshotForTesting(
+            SystemTelemetrySnapshot(
+                frameJank = com.droid.corewatch.data.FrameJankSnapshot(hasDumpPermission = false),
+            ),
+        )
+        vm.selectTab(CorewatchTab.Displays)
+        composeRule.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(
+                androidx.compose.ui.platform.LocalContext provides wrappedCtx,
+            ) {
+                CorewatchTheme(dark = true) {
+                    CorewatchAppRoot(vm = vm, canDrawOverlays = false)
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("copy_display_dump_adb_btn").performScrollTo().performClick()
+        val cm = app.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val copied = cm.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
+        assertTrue(copied.contains("pm grant --user current $customPkg android.permission.DUMP"))
+        assertTrue(copied.contains("pm grant --user current $customPkg android.permission.PACKAGE_USAGE_STATS"))
+        assertFalse(copied.contains("com.droid.corewatch"))
     }
 }

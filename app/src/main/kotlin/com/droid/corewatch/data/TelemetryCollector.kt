@@ -58,6 +58,9 @@ import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 /**
@@ -79,8 +82,10 @@ class TelemetryCollector(
     private val procVmstatFile: File = File("/proc/vmstat"),
     private val usbSysfsRoot: File = File("/sys/bus/usb/devices"),
     private val netSysfsRoot: File = File("/sys/class/net"),
-    val vrrAndFrameTracker: VrrAndFrameWindowTracker = VrrAndFrameWindowTracker(),
-) {
+    val vrrAndFrameTracker: VrrAndFrameWindowTracker = VrrAndFrameWindowTracker(
+        selfPackageName = context.packageName,
+    ),
+) : AutoCloseable {
     private enum class GpuSysfsBackend {
         XE,
         I915,
@@ -116,7 +121,12 @@ class TelemetryCollector(
     @Volatile
     private var latestWifiTransportInfo: WifiInfo? = null
     private val latestEthernetNetworks: MutableSet<Network> = ConcurrentHashMap.newKeySet()
+    private val registrationLock = Any()
+    private val closed = AtomicBoolean(false)
     private var networkCallbacksRegistered: Boolean = false
+    private var registeredConnectivityManager: ConnectivityManager? = null
+    private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    private var ethernetNetworkCallback: ConnectivityManager.NetworkCallback? = null
     private val isEmulatorBuild: Boolean by lazy {
         val hw = (Build.HARDWARE ?: "").lowercase(java.util.Locale.US)
         val fp = (Build.FINGERPRINT ?: "").lowercase(java.util.Locale.US)
@@ -127,6 +137,8 @@ class TelemetryCollector(
     private var lastLegacyWifiPollElapsedMs: Long = 0L
     private var cachedLegacyWifiInfo: WifiInfo? = null
     private var wifiScanCallbackRegistered: Boolean = false
+    private var registeredWifiManager: WifiManager? = null
+    private var wifiScanCallback: WifiManager.ScanResultsCallback? = null
     @Volatile
     private var wifiScanResultsDirty: Boolean = true
     private var lastWifiCapSampleElapsedMs: Long = 0L
@@ -147,8 +159,10 @@ class TelemetryCollector(
     private var latestBeaconCountry80211d: String? = null
     @Volatile
     private var a2dpProxy: BluetoothA2dp? = null
+    private var a2dpAdapter: BluetoothAdapter? = null
     private var a2dpProxyRequested: Boolean = false
     private var a2dpReceiverRegistered: Boolean = false
+    private var a2dpBroadcastReceiver: BroadcastReceiver? = null
     @Volatile
     private var a2dpCodecStatusDenied: Boolean = false
     @Volatile
@@ -163,8 +177,6 @@ class TelemetryCollector(
     private var btStackRefreshInFlight: Boolean = false
     @Volatile
     private var cachedBtDumpsysText: String = ""
-    @Volatile
-    private var cachedBtLogcatText: String = ""
     @Volatile
     private var cachedAudioDropStats: BluetoothAudioDropStats = BluetoothAudioDropStats()
     private val btStackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
@@ -192,6 +204,9 @@ class TelemetryCollector(
     private var cachedCpuModelName: String? = null
     private val usbHotplugTracker = UsbHotplugTracker()
     private var usbListenersRegistered: Boolean = false
+    private var usbBroadcastReceiver: BroadcastReceiver? = null
+    private var usbInputListener: InputManager.InputDeviceListener? = null
+    private var usbAudioCallback: AudioDeviceCallback? = null
     @Volatile
     private var usbTopologyDirty: Boolean = true
     private var lastUsbSampleElapsedMs: Long = 0L
@@ -208,6 +223,10 @@ class TelemetryCollector(
     private val systemDumpExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
         Thread(r, "corewatch-sys-dump").apply { isDaemon = true }
     }
+    private val processWatchdog = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "corewatch-proc-watchdog").apply { isDaemon = true }
+    }
+    private val activeProcesses: MutableSet<Process> = ConcurrentHashMap.newKeySet()
     @Volatile
     private var lastThermalDumpSampleElapsedMs: Long = 0L
     @Volatile
@@ -244,6 +263,175 @@ class TelemetryCollector(
 
     internal fun notifyA2dpConnectionChangedForTesting() {
         onA2dpConnectionOrProxyChanged()
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val appCtx = context.applicationContext
+        val cm: ConnectivityManager?
+        val wifiCb: ConnectivityManager.NetworkCallback?
+        val ethCb: ConnectivityManager.NetworkCallback?
+        val wm: WifiManager?
+        val scanCb: WifiManager.ScanResultsCallback?
+        val btAdapter: BluetoothAdapter?
+        val proxy: BluetoothA2dp?
+        val btRx: BroadcastReceiver?
+        val usbRx: BroadcastReceiver?
+        val inputListener: InputManager.InputDeviceListener?
+        val audioCb: AudioDeviceCallback?
+        val procs: List<Process>
+        synchronized(registrationLock) {
+            cm = registeredConnectivityManager
+            wifiCb = wifiNetworkCallback
+            ethCb = ethernetNetworkCallback
+            registeredConnectivityManager = null
+            wifiNetworkCallback = null
+            ethernetNetworkCallback = null
+
+            wm = registeredWifiManager
+            scanCb = wifiScanCallback
+            registeredWifiManager = null
+            wifiScanCallback = null
+
+            btAdapter = a2dpAdapter
+            proxy = a2dpProxy
+            a2dpAdapter = null
+            a2dpProxy = null
+
+            btRx = a2dpBroadcastReceiver
+            a2dpBroadcastReceiver = null
+
+            usbRx = usbBroadcastReceiver
+            usbBroadcastReceiver = null
+            inputListener = usbInputListener
+            usbInputListener = null
+            audioCb = usbAudioCallback
+            usbAudioCallback = null
+
+            procs = activeProcesses.toList()
+            activeProcesses.clear()
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            wifiCb?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+            ethCb?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            scanCb?.let { cb -> runCatching { wm?.unregisterScanResultsCallback(cb) } }
+        }
+        if (btAdapter != null && proxy != null) {
+            runCatching { btAdapter.closeProfileProxy(BluetoothProfile.A2DP, proxy) }
+        }
+        btRx?.let { rx -> runCatching { appCtx.unregisterReceiver(rx) } }
+        usbRx?.let { rx -> runCatching { appCtx.unregisterReceiver(rx) } }
+        inputListener?.let { listener ->
+            runCatching {
+                (appCtx.getSystemService(Context.INPUT_SERVICE) as? InputManager)
+                    ?.unregisterInputDeviceListener(listener)
+            }
+        }
+        audioCb?.let { cb ->
+            runCatching {
+                (appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)
+                    ?.unregisterAudioDeviceCallback(cb)
+            }
+        }
+
+        procs.forEach { proc -> runCatching { proc.destroyForcibly() } }
+        AccelIoctlBridge.closeMetricStreamer()
+        btStackExecutor.shutdownNow()
+        graphicsStatsExecutor.shutdownNow()
+        systemDumpExecutor.shutdownNow()
+        processWatchdog.shutdownNow()
+    }
+
+    private fun appendBoundedLine(sb: StringBuilder, line: String, maxChars: Int): Boolean {
+        val remaining = maxChars - sb.length
+        if (remaining <= 0) return false
+        if (line.length + 1 <= remaining) {
+            sb.append(line).append('\n')
+            return sb.length < maxChars
+        }
+        sb.append(line, 0, remaining)
+        return false
+    }
+
+    private fun runBoundedCommand(
+        command: List<String>,
+        maxLines: Int,
+        maxChars: Int,
+        timeoutMs: Long = 5_000L,
+    ): String = runBoundedCommandLines(command, maxLines, maxChars, timeoutMs) { line, sb ->
+        appendBoundedLine(sb, line, maxChars)
+    }
+
+    private fun runBoundedCommandLines(
+        command: List<String>,
+        maxLines: Int,
+        maxChars: Int,
+        timeoutMs: Long = 5_000L,
+        onLine: (String, StringBuilder) -> Boolean,
+    ): String {
+        if (closed.get()) return ""
+        val proc = ProcessBuilder(command)
+            .redirectErrorStream(true)
+            .start()
+        val registered = synchronized(registrationLock) {
+            if (closed.get()) {
+                false
+            } else {
+                activeProcesses.add(proc)
+                true
+            }
+        }
+        if (!registered) {
+            runCatching { proc.destroyForcibly() }
+            return ""
+        }
+        val watchdogTask = runCatching {
+            processWatchdog.schedule(
+                { runCatching { proc.destroyForcibly() } },
+                timeoutMs,
+                TimeUnit.MILLISECONDS,
+            )
+        }.getOrNull()
+        if (watchdogTask == null || closed.get()) {
+            watchdogTask?.cancel(false)
+            activeProcesses.remove(proc)
+            runCatching { proc.destroyForcibly() }
+            return ""
+        }
+        var stoppedEarly = false
+        return try {
+            val sb = StringBuilder(minOf(maxChars, 16_384))
+            proc.inputStream.bufferedReader().use { reader ->
+                var linesRead = 0
+                while (linesRead < maxLines && sb.length < maxChars && !closed.get()) {
+                    val line = reader.readLine() ?: break
+                    linesRead++
+                    if (!onLine(line, sb)) {
+                        stoppedEarly = true
+                        break
+                    }
+                }
+                if (linesRead >= maxLines || sb.length >= maxChars || closed.get()) {
+                    stoppedEarly = true
+                }
+            }
+            if (stoppedEarly || closed.get()) {
+                runCatching { proc.destroyForcibly() }
+            }
+            runCatching { proc.waitFor(1_000L, TimeUnit.MILLISECONDS) }
+            sb.toString()
+        } finally {
+            watchdogTask.cancel(false)
+            activeProcesses.remove(proc)
+            runCatching {
+                if (proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
     }
 
     fun resetWindowCounters() {
@@ -573,7 +761,7 @@ class TelemetryCollector(
     }
 
     private fun scheduleThermalServiceDumpRefresh(nowElapsedMs: Long) {
-        if (thermalDumpDenied || thermalDumpRefreshInFlight) return
+        if (closed.get() || thermalDumpDenied || thermalDumpRefreshInFlight) return
         val dt = nowElapsedMs - lastThermalDumpSampleElapsedMs
         if (lastThermalDumpSampleElapsedMs != 0L && dt in 0L until 2_000L) return
         thermalDumpRefreshInFlight = true
@@ -581,20 +769,11 @@ class TelemetryCollector(
         runCatching {
             systemDumpExecutor.execute {
                 try {
-                    val proc = ProcessBuilder("/system/bin/dumpsys", "thermalservice")
-                        .redirectErrorStream(true)
-                        .start()
-                    val sb = StringBuilder(16_384)
-                    proc.inputStream.bufferedReader().use { reader ->
-                        var linesRead = 0
-                        while (linesRead < 1_024 && sb.length < 131_072) {
-                            val line = reader.readLine() ?: break
-                            linesRead++
-                            sb.appendLine(line)
-                        }
-                    }
-                    runCatching { proc.destroy() }
-                    val output = sb.toString()
+                    val output = runBoundedCommand(
+                        command = listOf("/system/bin/dumpsys", "thermalservice"),
+                        maxLines = 1_024,
+                        maxChars = 131_072,
+                    )
                     if (output.contains("Can't find service", ignoreCase = true) ||
                         output.contains("Permission Denial", ignoreCase = true)
                     ) {
@@ -791,7 +970,7 @@ class TelemetryCollector(
     }
 
     private fun scheduleExitInfoDumpRefresh(nowElapsedMs: Long) {
-        if (exitInfoDumpDenied || exitInfoDumpRefreshInFlight) return
+        if (closed.get() || exitInfoDumpDenied || exitInfoDumpRefreshInFlight) return
         val dt = nowElapsedMs - lastExitInfoDumpSampleElapsedMs
         if (lastExitInfoDumpSampleElapsedMs != 0L && dt in 0L until 5_000L) return
         exitInfoDumpRefreshInFlight = true
@@ -799,20 +978,11 @@ class TelemetryCollector(
         runCatching {
             systemDumpExecutor.execute {
                 try {
-                    val proc = ProcessBuilder("/system/bin/dumpsys", "activity", "exit-info")
-                        .redirectErrorStream(true)
-                        .start()
-                    val sb = StringBuilder(65_536)
-                    proc.inputStream.bufferedReader().use { reader ->
-                        var linesRead = 0
-                        while (linesRead < 40_000 && sb.length < 4_194_304) {
-                            val line = reader.readLine() ?: break
-                            linesRead++
-                            sb.appendLine(line)
-                        }
-                    }
-                    runCatching { proc.destroy() }
-                    val output = sb.toString()
+                    val output = runBoundedCommand(
+                        command = listOf("/system/bin/dumpsys", "activity", "exit-info"),
+                        maxLines = 40_000,
+                        maxChars = 4_194_304,
+                    )
                     if (output.contains("Can't find service", ignoreCase = true) ||
                         output.contains("Permission Denial", ignoreCase = true)
                     ) {
@@ -1016,15 +1186,16 @@ class TelemetryCollector(
     )
 
     private fun ensureNetworkCallbacksRegistered(cm: ConnectivityManager?) {
-        if (networkCallbacksRegistered || cm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
-        networkCallbacksRegistered = true
-        runCatching {
-            val wifiReq = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .build()
-            cm.registerNetworkCallback(
-                wifiReq,
-                object : ConnectivityManager.NetworkCallback() {
+        if (closed.get() || cm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        synchronized(registrationLock) {
+            if (closed.get() || networkCallbacksRegistered) return
+            networkCallbacksRegistered = true
+            registeredConnectivityManager = cm
+            runCatching {
+                val wifiReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         latestWifiNetwork = network
                     }
@@ -1040,16 +1211,15 @@ class TelemetryCollector(
                             latestWifiTransportInfo = null
                         }
                     }
-                },
-            )
-        }
-        runCatching {
-            val ethReq = NetworkRequest.Builder()
-                .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
-                .build()
-            cm.registerNetworkCallback(
-                ethReq,
-                object : ConnectivityManager.NetworkCallback() {
+                }
+                cm.registerNetworkCallback(wifiReq, cb)
+                wifiNetworkCallback = cb
+            }
+            runCatching {
+                val ethReq = NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    .build()
+                val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
                         latestEthernetNetworks.add(network)
                     }
@@ -1061,8 +1231,10 @@ class TelemetryCollector(
                     override fun onLost(network: Network) {
                         latestEthernetNetworks.remove(network)
                     }
-                },
-            )
+                }
+                cm.registerNetworkCallback(ethReq, cb)
+                ethernetNetworkCallback = cb
+            }
         }
     }
 
@@ -1429,21 +1601,25 @@ class TelemetryCollector(
     }
 
     private fun ensureWifiScanCallbackRegistered(wm: WifiManager?) {
-        if (wifiScanCallbackRegistered || wm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
-        wifiScanCallbackRegistered = true
-        runCatching {
-            wm.registerScanResultsCallback(
-                { runnable -> runnable.run() },
-                object : WifiManager.ScanResultsCallback() {
+        if (closed.get() || wm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        synchronized(registrationLock) {
+            if (closed.get() || wifiScanCallbackRegistered) return
+            wifiScanCallbackRegistered = true
+            registeredWifiManager = wm
+            runCatching {
+                val cb = object : WifiManager.ScanResultsCallback() {
                     override fun onScanResultsAvailable() {
                         wifiScanResultsDirty = true
                     }
-                },
-            )
+                }
+                wm.registerScanResultsCallback({ runnable -> runnable.run() }, cb)
+                wifiScanCallback = cb
+            }
         }
     }
 
     private fun scheduleWifiCountryDumpsysIfPermitted(nowElapsedMs: Long) {
+        if (closed.get()) return
         val hasDump = ContextCompat.checkSelfPermission(context, Manifest.permission.DUMP) == PackageManager.PERMISSION_GRANTED
         if (!hasDump || wifiDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastWifiDumpsysSampleElapsedMs
@@ -1453,32 +1629,28 @@ class TelemetryCollector(
         runCatching {
             btStackExecutor.execute {
                 try {
-                    val proc = ProcessBuilder("/system/bin/dumpsys", "wifi")
-                        .redirectErrorStream(true)
-                        .start()
-                    val sb = StringBuilder(4_096)
                     var sawDriverCountry = false
                     var sawWifi6GhzRes = false
-                    proc.inputStream.bufferedReader().use { reader ->
-                        var linesRead = 0
-                        while (linesRead < 30_000 && sb.length < 16_384) {
-                            val line = reader.readLine() ?: break
-                            linesRead++
-                            val matchCountry = line.contains("CountryCode", ignoreCase = true)
-                            val match6gChan = line.contains("SupportedChannelListIn6g")
-                            val match6gRes = line.contains("config_wifi6ghzSupport", ignoreCase = true) ||
-                                line.contains("config_wifiSoftap6ghzSupported", ignoreCase = true)
-                            val matchDriver = line.contains("iwlwifi", ignoreCase = true)
-                            if (matchCountry || match6gChan || match6gRes || matchDriver) {
-                                sb.appendLine(line)
-                                if (line.contains("mDriverCountryCode:")) sawDriverCountry = true
-                                if (line.contains("config_wifi6ghzSupport", ignoreCase = true)) sawWifi6GhzRes = true
-                                if (sawDriverCountry && sawWifi6GhzRes) break
-                            }
+                    val filtered = runBoundedCommandLines(
+                        command = listOf("/system/bin/dumpsys", "wifi"),
+                        maxLines = 30_000,
+                        maxChars = 16_384,
+                    ) { line, sb ->
+                        val matchCountry = line.contains("CountryCode", ignoreCase = true)
+                        val match6gChan = line.contains("SupportedChannelListIn6g")
+                        val match6gRes = line.contains("config_wifi6ghzSupport", ignoreCase = true) ||
+                            line.contains("config_wifiSoftap6ghzSupported", ignoreCase = true)
+                        val matchDriver = line.contains("iwlwifi", ignoreCase = true)
+                        if (matchCountry || match6gChan || match6gRes || matchDriver) {
+                            val hasSpace = appendBoundedLine(sb, line, 16_384)
+                            if (line.contains("mDriverCountryCode:")) sawDriverCountry = true
+                            if (line.contains("config_wifi6ghzSupport", ignoreCase = true)) sawWifi6GhzRes = true
+                            hasSpace && !(sawDriverCountry && sawWifi6GhzRes)
+                        } else {
+                            true
                         }
                     }
-                    runCatching { proc.destroy() }
-                    val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(sb.toString())
+                    val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(filtered)
                     if (parsed.countryAndSource != null ||
                         parsed.driver6GhzChannelListSeen ||
                         parsed.wifiResConfig6GhzSta != null ||
@@ -2225,29 +2397,52 @@ class TelemetryCollector(
 
         // Bind A2DP profile proxy lazily and listen for A2DP connection/codec state changes
         ensureA2dpBroadcastReceiverRegistered()
-        if (!a2dpProxyRequested && isEnabled) {
-            a2dpProxyRequested = true
-            runCatching {
-                adapter.getProfileProxy(
-                    context.applicationContext,
-                    object : BluetoothProfile.ServiceListener {
-                        override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
-                            if (profile == BluetoothProfile.A2DP) {
-                                a2dpProxy = proxy as? BluetoothA2dp
-                                onA2dpConnectionOrProxyChanged()
+        if (!closed.get() && isEnabled) {
+            val shouldRequest = synchronized(registrationLock) {
+                if (closed.get() || a2dpProxyRequested) {
+                    false
+                } else {
+                    a2dpProxyRequested = true
+                    a2dpAdapter = adapter
+                    true
+                }
+            }
+            if (shouldRequest) {
+                runCatching {
+                    adapter.getProfileProxy(
+                        context.applicationContext,
+                        object : BluetoothProfile.ServiceListener {
+                            override fun onServiceConnected(profile: Int, proxy: BluetoothProfile?) {
+                                if (profile != BluetoothProfile.A2DP) return
+                                val a2dp = proxy as? BluetoothA2dp ?: return
+                                val closeImmediately = synchronized(registrationLock) {
+                                    if (closed.get()) {
+                                        true
+                                    } else {
+                                        a2dpProxy = a2dp
+                                        false
+                                    }
+                                }
+                                if (closeImmediately) {
+                                    runCatching { adapter.closeProfileProxy(BluetoothProfile.A2DP, a2dp) }
+                                } else {
+                                    onA2dpConnectionOrProxyChanged()
+                                }
                             }
-                        }
 
-                        override fun onServiceDisconnected(profile: Int) {
-                            if (profile == BluetoothProfile.A2DP) {
-                                a2dpProxy = null
-                                cachedA2dpCodecInfo = null
-                                lastProbedA2dpDevice = null
+                            override fun onServiceDisconnected(profile: Int) {
+                                if (profile == BluetoothProfile.A2DP) {
+                                    synchronized(registrationLock) {
+                                        a2dpProxy = null
+                                    }
+                                    cachedA2dpCodecInfo = null
+                                    lastProbedA2dpDevice = null
+                                }
                             }
-                        }
-                    },
-                    BluetoothProfile.A2DP,
-                )
+                        },
+                        BluetoothProfile.A2DP,
+                    )
+                }
             }
         }
 
@@ -2378,76 +2573,44 @@ class TelemetryCollector(
             context,
             "android.permission.DUMP",
         ) == PackageManager.PERMISSION_GRANTED
-        val hasReadLogs = ContextCompat.checkSelfPermission(
-            context,
-            "android.permission.READ_LOGS",
-        ) == PackageManager.PERMISSION_GRANTED
 
-        if (hasDumpPerm || hasReadLogs) {
+        if (hasDumpPerm) {
             val elapsedSinceLast = nowElapsedMs - lastBtStackSampleElapsedMs
-            if (!btStackRefreshInFlight && (lastBtStackSampleElapsedMs == 0L || elapsedSinceLast >= 3_000L || elapsedSinceLast < 0L)) {
+            if (!closed.get() && !btStackRefreshInFlight && (lastBtStackSampleElapsedMs == 0L || elapsedSinceLast >= 3_000L || elapsedSinceLast < 0L)) {
                 btStackRefreshInFlight = true
                 lastBtStackSampleElapsedMs = nowElapsedMs
-                btStackExecutor.execute {
-                    try {
-                        val dumpOut = if (hasDumpPerm) {
-                            runCatching {
-                                val proc = ProcessBuilder("dumpsys", "bluetooth_manager")
-                                    .redirectErrorStream(true)
-                                    .start()
-                                val text = proc.inputStream.bufferedReader().use { it.readText() }
-                                proc.waitFor()
-                                text
-                            }.getOrDefault("")
-                        } else {
-                            ""
-                        }
-                        val logOut = if (!hasDumpPerm && hasReadLogs) {
-                            runCatching {
-                                val proc = ProcessBuilder(
-                                    "logcat",
-                                    "-d",
-                                    "-s",
-                                    "A2dpService:D",
-                                    "bluetooth-a2dp-aidl:I",
-                                    "A2dpStateMachine:D",
-                                    "btif_a2dp_source:V",
-                                    "bta_ag_sco:V",
-                                    "le_audio:V",
+                runCatching {
+                    btStackExecutor.execute {
+                        try {
+                            val dumpOut = runCatching {
+                                runBoundedCommand(
+                                    command = listOf("/system/bin/dumpsys", "bluetooth_manager"),
+                                    maxLines = 25_000,
+                                    maxChars = 2_097_152,
                                 )
-                                    .redirectErrorStream(true)
-                                    .start()
-                                val text = proc.inputStream.bufferedReader().use { it.readText() }
-                                proc.waitFor()
-                                text
                             }.getOrDefault("")
-                        } else {
-                            ""
+                            cachedBtDumpsysText = dumpOut
+                            cachedAudioDropStats = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
+                                dumpsysText = dumpOut,
+                                logcatText = "",
+                                isScoOn = isScoOn,
+                                isLeAudioActive = isLeAudioActive,
+                            )
+                        } finally {
+                            btStackRefreshInFlight = false
                         }
-                        cachedBtDumpsysText = dumpOut
-                        cachedBtLogcatText = logOut
-                        cachedAudioDropStats = WirelessTelemetryParsers.parseBluetoothAudioDropStats(
-                            dumpsysText = dumpOut,
-                            logcatText = logOut,
-                            isScoOn = isScoOn,
-                            isLeAudioActive = isLeAudioActive,
-                        )
-                    } finally {
-                        btStackRefreshInFlight = false
                     }
+                }.onFailure {
+                    btStackRefreshInFlight = false
                 }
             }
         } else {
             cachedAudioDropStats = BluetoothAudioDropStats()
         }
 
-        // Fallback: if A2DP is active and getCodecStatus is gated by BLUETOOTH_PRIVILEGED, inspect dumpsys + logcat
+        // Fallback: if A2DP is active and getCodecStatus is gated by BLUETOOTH_PRIVILEGED, inspect dumpsys output
         if (btOutput?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && codecName == "A2DP Audio Stream") {
-            val combinedSource = if (cachedBtDumpsysText.isNotEmpty() || cachedBtLogcatText.isNotEmpty()) {
-                "$cachedBtDumpsysText\n$cachedBtLogcatText"
-            } else {
-                ""
-            }
+            val combinedSource = cachedBtDumpsysText
             val cacheKey = "$routeName|$audioModeLabel|${combinedSource.length}"
             val logCodec = if (cacheKey == cachedLogcatCodecKey && cachedLogcatCodecSnapshot != null) {
                 cachedLogcatCodecSnapshot
@@ -2671,12 +2834,20 @@ class TelemetryCollector(
             cachedAccelDevNode = resolved
             resolved
         }
-        if (!npuDrmProbed) {
+        if (!closed.get() && !npuDrmProbed) {
             npuDrmProbed = true
             cachedNpuDrmVersion = AccelIoctlBridge.queryDrmVersion(accelDevNode)
-            cachedIvpuStaticParams = AccelIoctlBridge.queryIvpuParams(accelDevNode, heartbeatOnly = false)
-        } else if (cachedIvpuStaticParams != null) {
-            val hbUpdate = AccelIoctlBridge.queryIvpuParams(accelDevNode, heartbeatOnly = true)
+            cachedIvpuStaticParams = if (!closed.get() && cachedNpuDrmVersion?.driverName == "intel_vpu") {
+                AccelIoctlBridge.queryIvpuParams(accelDevNode, heartbeatOnly = false).also {
+                    if (closed.get()) AccelIoctlBridge.closeMetricStreamer()
+                }
+            } else {
+                null
+            }
+        } else if (!closed.get() && cachedIvpuStaticParams != null && cachedNpuDrmVersion?.driverName == "intel_vpu") {
+            val hbUpdate = AccelIoctlBridge.queryIvpuParams(accelDevNode, heartbeatOnly = true).also {
+                if (closed.get()) AccelIoctlBridge.closeMetricStreamer()
+            }
             if (hbUpdate != null) {
                 cachedIvpuStaticParams = cachedIvpuStaticParams!!.copy(
                     engineHeartbeat = hbUpdate.engineHeartbeat,
@@ -2751,61 +2922,63 @@ class TelemetryCollector(
     }
 
     private fun ensureUsbListenersRegistered() {
-        if (usbListenersRegistered) return
-        usbListenersRegistered = true
+        if (closed.get()) return
         val appCtx = context.applicationContext
+        synchronized(registrationLock) {
+            if (closed.get() || usbListenersRegistered) return
+            usbListenersRegistered = true
 
-        runCatching {
-            val filter = IntentFilter().apply {
-                addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
-                addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
-            }
-            ContextCompat.registerReceiver(
-                appCtx,
-                object : BroadcastReceiver() {
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+                    addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+                }
+                val rx = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
                         usbTopologyDirty = true
                     }
-                },
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED,
-            )
-        }
+                }
+                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                usbBroadcastReceiver = rx
+            }
 
-        runCatching {
-            val im = appCtx.getSystemService(Context.INPUT_SERVICE) as? InputManager
-            im?.registerInputDeviceListener(
-                object : InputManager.InputDeviceListener {
-                    override fun onInputDeviceAdded(deviceId: Int) {
-                        usbTopologyDirty = true
-                    }
+            runCatching {
+                val im = appCtx.getSystemService(Context.INPUT_SERVICE) as? InputManager
+                if (im != null) {
+                    val listener = object : InputManager.InputDeviceListener {
+                        override fun onInputDeviceAdded(deviceId: Int) {
+                            usbTopologyDirty = true
+                        }
 
-                    override fun onInputDeviceRemoved(deviceId: Int) {
-                        usbTopologyDirty = true
-                    }
+                        override fun onInputDeviceRemoved(deviceId: Int) {
+                            usbTopologyDirty = true
+                        }
 
-                    override fun onInputDeviceChanged(deviceId: Int) {
-                        usbTopologyDirty = true
+                        override fun onInputDeviceChanged(deviceId: Int) {
+                            usbTopologyDirty = true
+                        }
                     }
-                },
-                null,
-            )
-        }
+                    im.registerInputDeviceListener(listener, null)
+                    usbInputListener = listener
+                }
+            }
 
-        runCatching {
-            val audioMgr = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-            audioMgr?.registerAudioDeviceCallback(
-                object : AudioDeviceCallback() {
-                    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
-                        usbTopologyDirty = true
-                    }
+            runCatching {
+                val audioMgr = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                if (audioMgr != null) {
+                    val cb = object : AudioDeviceCallback() {
+                        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                            usbTopologyDirty = true
+                        }
 
-                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
-                        usbTopologyDirty = true
+                        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                            usbTopologyDirty = true
+                        }
                     }
-                },
-                null,
-            )
+                    audioMgr.registerAudioDeviceCallback(cb, null)
+                    usbAudioCallback = cb
+                }
+            }
         }
     }
 
@@ -2846,7 +3019,7 @@ class TelemetryCollector(
             vrrAndFrameTracker.clearGraphicsStatsState()
             return
         }
-        if (gfxStatsRefreshInFlight) return
+        if (closed.get() || gfxStatsRefreshInFlight) return
         val dt = nowElapsedMs - lastGfxStatsSampleElapsedMs
         if (lastGfxStatsSampleElapsedMs != 0L && dt in 0L until 1_500L) {
             return
@@ -2857,21 +3030,13 @@ class TelemetryCollector(
         runCatching {
             graphicsStatsExecutor.execute {
                 try {
-                    val proc = ProcessBuilder("/system/bin/dumpsys", "graphicsstats")
-                        .redirectErrorStream(true)
-                        .start()
-                    val sb = StringBuilder(131_072)
-                    proc.inputStream.bufferedReader().use { reader ->
-                        var linesRead = 0
-                        while (linesRead < 45_000 && sb.length < 2_097_152) {
-                            val line = reader.readLine() ?: break
-                            linesRead++
-                            sb.appendLine(line)
-                        }
-                    }
-                    runCatching { proc.destroy() }
+                    val output = runBoundedCommand(
+                        command = listOf("/system/bin/dumpsys", "graphicsstats"),
+                        maxLines = 45_000,
+                        maxChars = 2_097_152,
+                    )
                     if (gen == gfxStatsGeneration) {
-                        val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(sb.toString())
+                        val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(output)
                         if (records.isNotEmpty()) {
                             val sampleTs = maxOf(nowElapsedMs, SystemClock.elapsedRealtime())
                             vrrAndFrameTracker.recordGraphicsStatsSample(
@@ -2897,7 +3062,7 @@ class TelemetryCollector(
             cachedUsbDumpsysText = ""
             return
         }
-        if (usbDumpsysRefreshInFlight) return
+        if (closed.get() || usbDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastUsbDumpsysSampleElapsedMs
         if (!usbTopologyDirty && lastUsbDumpsysSampleElapsedMs != 0L && dt in 0L until 5_000L && cachedUsbDumpsysText.isNotEmpty()) {
             return
@@ -2907,34 +3072,29 @@ class TelemetryCollector(
         runCatching {
             btStackExecutor.execute {
                 try {
-                    val proc = ProcessBuilder("/system/bin/dumpsys", "usb")
-                        .redirectErrorStream(true)
-                        .start()
-                    val sb = StringBuilder(16_384)
-                    proc.inputStream.bufferedReader().use { reader ->
-                        var linesRead = 0
-                        var insidePortManager = false
-                        var braceDepth = 0
-                        while (linesRead < 3_500 && sb.length < 131_072) {
-                            val line = reader.readLine() ?: break
-                            linesRead++
-                            val trimmed = line.trim()
-                            if (!insidePortManager) {
-                                if (trimmed.startsWith("port_manager={")) {
-                                    insidePortManager = true
-                                    braceDepth = line.count { it == '{' } - line.count { it == '}' }
-                                    sb.appendLine(line)
-                                    if (braceDepth <= 0) break
-                                }
+                    var insidePortManager = false
+                    var braceDepth = 0
+                    cachedUsbDumpsysText = runBoundedCommandLines(
+                        command = listOf("/system/bin/dumpsys", "usb"),
+                        maxLines = 3_500,
+                        maxChars = 131_072,
+                    ) { line, sb ->
+                        val trimmed = line.trim()
+                        if (!insidePortManager) {
+                            if (trimmed.startsWith("port_manager={")) {
+                                insidePortManager = true
+                                braceDepth = line.count { it == '{' } - line.count { it == '}' }
+                                val hasSpace = appendBoundedLine(sb, line, 131_072)
+                                hasSpace && braceDepth > 0
                             } else {
-                                sb.appendLine(line)
-                                braceDepth += line.count { it == '{' } - line.count { it == '}' }
-                                if (braceDepth <= 0) break
+                                true
                             }
+                        } else {
+                            val hasSpace = appendBoundedLine(sb, line, 131_072)
+                            braceDepth += line.count { it == '{' } - line.count { it == '}' }
+                            hasSpace && braceDepth > 0
                         }
                     }
-                    runCatching { proc.destroy() }
-                    cachedUsbDumpsysText = sb.toString()
                 } catch (_: Throwable) {
                     // Ignore process sandbox failures
                 } finally {
@@ -3159,27 +3319,27 @@ class TelemetryCollector(
     }
 
     private fun ensureA2dpBroadcastReceiverRegistered() {
-        if (a2dpReceiverRegistered) return
-        a2dpReceiverRegistered = true
+        if (closed.get()) return
         val appCtx = context.applicationContext
-        runCatching {
-            val filter = IntentFilter().apply {
-                addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
-                addAction(ACTION_A2DP_CODEC_CONFIG_CHANGED)
-            }
-            ContextCompat.registerReceiver(
-                appCtx,
-                object : BroadcastReceiver() {
+        synchronized(registrationLock) {
+            if (closed.get() || a2dpReceiverRegistered) return
+            a2dpReceiverRegistered = true
+            runCatching {
+                val filter = IntentFilter().apply {
+                    addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+                    addAction(ACTION_A2DP_CODEC_CONFIG_CHANGED)
+                }
+                val rx = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
                         when (intent?.action) {
                             BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> onA2dpConnectionOrProxyChanged()
                             ACTION_A2DP_CODEC_CONFIG_CHANGED -> a2dpCodecDirty = true
                         }
                     }
-                },
-                filter,
-                ContextCompat.RECEIVER_EXPORTED,
-            )
+                }
+                ContextCompat.registerReceiver(appCtx, rx, filter, ContextCompat.RECEIVER_EXPORTED)
+                a2dpBroadcastReceiver = rx
+            }
         }
     }
 

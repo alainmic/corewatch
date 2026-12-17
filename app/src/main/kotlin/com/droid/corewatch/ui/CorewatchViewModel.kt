@@ -332,6 +332,7 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    @Synchronized
     fun resetSessionHistory() {
         cpuRing.clear()
         gpuRing.clear()
@@ -429,6 +430,11 @@ class CorewatchViewModel(app: Application) : AndroidViewModel(app) {
         collector.invalidateUsbCaches()
         collector.invalidateBluetoothCaches()
         sampleNow()
+    }
+
+    override fun onCleared() {
+        collector.close()
+        super.onCleared()
     }
 
     internal fun setSnapshotForTesting(snapshot: SystemTelemetrySnapshot) {

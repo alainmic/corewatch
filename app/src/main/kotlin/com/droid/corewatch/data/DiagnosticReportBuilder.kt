@@ -112,7 +112,7 @@ object DiagnosticReportBuilder {
         }
         val topSensor = snapshot.thermalSensors.maxByOrNull { it.celsius }
         val sensorSummary = if (topSensor != null) {
-            String.format(Locale.US, "%s: %.1f °C", topSensor.name, topSensor.celsius)
+            String.format(Locale.US, "%s: %.1f °C", SysfsParsers.sanitizeSensorName(topSensor.name, "Sensor"), topSensor.celsius)
         } else {
             String.format(Locale.US, "Battery: %.1f °C", snapshot.battery.temperatureCelsius)
         }
@@ -125,7 +125,8 @@ object DiagnosticReportBuilder {
         } else {
             snapshot.displays.joinToString("; ") { d ->
                 val warn = if (d.bottleneckWarning != null) " ⚠️ 30Hz Bottleneck" else ""
-                "${d.name} (${d.activeResolutionLabel} @ ${d.activeRefreshLabel}, ${d.vrrStatusBadge} [${d.vrrRangeSummary}], ${d.scalePercent}% scale$warn)"
+                val safeName = SysfsParsers.sanitizeSensorName(d.name, "Display")
+                "`$safeName` (${d.activeResolutionLabel} @ ${d.activeRefreshLabel}, ${d.vrrStatusBadge} [${d.vrrRangeSummary}], ${d.scalePercent}% scale$warn)"
             }
         }
 
@@ -295,7 +296,7 @@ object DiagnosticReportBuilder {
             appendLine(
                 String.format(
                     Locale.US,
-                    "| **Wi-Fi Radio & RegDomain** | Max `%s` (`%s` · Max PHY `%s` · Region `%s` [%s] · %s)%s |",
+                    "| **Wi-Fi Radio & RegDomain** | Max `%s` (`%s` · Max PHY `%s` · Region `%s` [`%s`] · %s)%s |",
                     SysfsParsers.sanitizeSensorName(wifiCap.maxGenerationLabel, "Unknown"),
                     SysfsParsers.sanitizeSensorName(wifiCap.supportedBandsSummary, "Unknown"),
                     SysfsParsers.sanitizeSensorName(wifiCap.maxPhySpeedSummary, "N/A"),
@@ -348,7 +349,10 @@ object DiagnosticReportBuilder {
                     Locale.US,
                     "| **Bluetooth & Codec** | `%s` — Route: `%s` · Codec: `%s` (`%s`, `%s`, `%s`) · Drops (%s) · Connected: `%d` (`%d` paired) |",
                     SysfsParsers.sanitizeSensorName(snapshot.bluetooth.connectionStateLabel, "Off"),
-                    SysfsParsers.sanitizeSensorName(snapshot.bluetooth.audioCodec.activeRouteLabel, "Speaker"),
+                    SysfsParsers.sanitizeSensorName(
+                        snapshot.bluetooth.audioCodec.activeRouteLabel.substringBefore('(').trim(),
+                        "Speaker",
+                    ),
                     SysfsParsers.sanitizeSensorName(snapshot.bluetooth.audioCodec.activeCodecName, "None"),
                     SysfsParsers.sanitizeSensorName(snapshot.bluetooth.audioCodec.sampleRateLabel, "48.0 kHz"),
                     SysfsParsers.sanitizeSensorName(snapshot.bluetooth.audioCodec.bitsPerSampleLabel, "24-bit"),
