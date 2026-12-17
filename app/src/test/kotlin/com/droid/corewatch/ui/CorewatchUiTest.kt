@@ -52,6 +52,7 @@ import kotlinx.coroutines.asCoroutineDispatcher
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -3112,5 +3113,90 @@ class CorewatchUiTest {
             shadowBm.setIsCharging(false)
             CaffeineController.syncWakeLock(app, shouldKeepAwake = false)
         }
+    }
+
+    @Test
+    fun telemetryCollectorClearsBeaconAndDumpDenialCachesOnRevocationInvalidationAndClose() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val shadowApp = org.robolectric.Shadows.shadowOf(app)
+        val wm = app.getSystemService(android.net.wifi.WifiManager::class.java)
+        @Suppress("DEPRECATION")
+        wm.isWifiEnabled = true
+        val collector = trackCollector(com.droid.corewatch.data.TelemetryCollector(app))
+
+        // 1. Seed beacon country and revoke Location: sample() must clear latestBeaconCountry80211d
+        // and not surface "802.11d AP Beacon".
+        org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "JP")
+        shadowApp.denyPermissions(
+            android.Manifest.permission.ACCESS_FINE_LOCATION,
+            android.Manifest.permission.ACCESS_COARSE_LOCATION,
+            android.Manifest.permission.BLUETOOTH_CONNECT,
+        )
+        org.robolectric.util.ReflectionHelpers.setField(collector, "cachedBtDumpsysText", "stale-bt")
+        org.robolectric.util.ReflectionHelpers.setField(collector, "cachedLogcatCodecKey", "stale-key")
+
+        val revokedSnap = collector.sample(CaffeineConfig(), nowElapsedMs = 1_000L)
+        assertNull(
+            org.robolectric.util.ReflectionHelpers.getField<String?>(collector, "latestBeaconCountry80211d"),
+        )
+        assertNotEquals("802.11d AP Beacon", revokedSnap.wifi.capabilities.countryCodeSource)
+        assertEquals(
+            "",
+            org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedBtDumpsysText"),
+        )
+        assertEquals(
+            "",
+            org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedLogcatCodecKey"),
+        )
+
+        // 2. invalidateThermalAndExitInfoCaches() and invalidateWifiCaches() clear sticky denials and
+        // throttle timestamps.
+        org.robolectric.util.ReflectionHelpers.setField(collector, "thermalDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "exitInfoDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastThermalDumpSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastExitInfoDumpSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastWifiDumpsysSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "CA")
+
+        collector.invalidateThermalAndExitInfoCaches()
+        collector.invalidateWifiCaches()
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "thermalDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "exitInfoDumpDenied"))
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastThermalDumpSampleElapsedMs"),
+        )
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastExitInfoDumpSampleElapsedMs"),
+        )
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastWifiDumpsysSampleElapsedMs"),
+        )
+        assertNull(
+            org.robolectric.util.ReflectionHelpers.getField<String?>(collector, "latestBeaconCountry80211d"),
+        )
+
+        // 3. close() clears beacon country and cached Wi-Fi scan/capability snapshots.
+        org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "DE")
+        collector.close()
+        assertNull(
+            org.robolectric.util.ReflectionHelpers.getField<String?>(collector, "latestBeaconCountry80211d"),
+        )
+        assertEquals(
+            com.droid.corewatch.data.WifiRadioCapabilities(),
+            org.robolectric.util.ReflectionHelpers.getField<com.droid.corewatch.data.WifiRadioCapabilities>(
+                collector,
+                "cachedWifiCapabilities",
+            ),
+        )
+
+        // 4. CaffeineController.setAutoRules resolves omitted rules after init() without clobbering.
+        CaffeineController.setAutoRules(app, autoOnAcCharging = true, autoOnExternalDisplay = true)
+        CaffeineController.setAutoRules(app, autoOnAcCharging = false)
+        assertFalse(CaffeineController.config.value.autoOnAcCharging)
+        assertTrue(CaffeineController.config.value.autoOnExternalDisplay)
+        CaffeineController.setAutoRules(app, autoOnAcCharging = false, autoOnExternalDisplay = false)
     }
 }

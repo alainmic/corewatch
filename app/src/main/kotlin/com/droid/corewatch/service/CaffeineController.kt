@@ -58,6 +58,7 @@ object CaffeineController {
         )
     }
 
+    @Synchronized
     fun setDuration(context: Context, duration: CaffeineDuration, nowElapsedMs: Long = SystemClock.elapsedRealtime()) {
         init(context)
         _config.value = _config.value.copy(
@@ -66,6 +67,7 @@ object CaffeineController {
         )
     }
 
+    @Synchronized
     fun toggleQuick(context: Context, nowElapsedMs: Long = SystemClock.elapsedRealtime()): CaffeineConfig {
         init(context)
         val next = CaffeinePolicy.toggleQuick(_config.value, nowElapsedMs)
@@ -73,20 +75,24 @@ object CaffeineController {
         return next
     }
 
+    @Synchronized
     fun setAutoRules(
         context: Context,
-        autoOnAcCharging: Boolean = _config.value.autoOnAcCharging,
-        autoOnExternalDisplay: Boolean = _config.value.autoOnExternalDisplay,
+        autoOnAcCharging: Boolean? = null,
+        autoOnExternalDisplay: Boolean? = null,
     ) {
         init(context)
-        val next = _config.value.copy(
-            autoOnAcCharging = autoOnAcCharging,
-            autoOnExternalDisplay = autoOnExternalDisplay,
+        val current = _config.value
+        val nextAc = autoOnAcCharging ?: current.autoOnAcCharging
+        val nextExt = autoOnExternalDisplay ?: current.autoOnExternalDisplay
+        val next = current.copy(
+            autoOnAcCharging = nextAc,
+            autoOnExternalDisplay = nextExt,
         )
         _config.value = next
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit {
-            putBoolean(KEY_AUTO_AC, autoOnAcCharging)
-            putBoolean(KEY_AUTO_EXT_DISPLAY, autoOnExternalDisplay)
+            putBoolean(KEY_AUTO_AC, nextAc)
+            putBoolean(KEY_AUTO_EXT_DISPLAY, nextExt)
         }
     }
 

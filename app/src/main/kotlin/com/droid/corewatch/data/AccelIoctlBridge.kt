@@ -32,7 +32,7 @@ data class IvpuParamInfo(
     val liveNceClockRaw: Long = -1L,
     val hasLiveClockIoctl: Boolean = false,
 ) {
-    val maxClockMhz: Int get() = (maxClockHz / 1_000_000L).toInt().coerceAtLeast(0)
+    val maxClockMhz: Int get() = (maxClockHz / 1_000_000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
 
     val liveDpuClockMhz: Int?
         get() = if (hasLiveClockIoctl && liveDpuClockRaw >= 0L) {
@@ -62,11 +62,12 @@ data class IvpuParamInfo(
     companion object {
         internal fun normalizeRawClockToMhz(raw: Long): Int {
             if (raw <= 0L) return 0
+            if (raw >= 10_000_000_000L) return 10_000
             return when {
-                raw >= 100_000_000L -> ((raw + 500_000L) / 1_000_000L).toInt()
-                raw >= 100_000L -> ((raw + 500L) / 1_000L).toInt()
-                else -> raw.toInt()
-            }.coerceIn(0, 10_000)
+                raw >= 100_000_000L -> ((raw + 500_000L) / 1_000_000L).coerceIn(0L, 10_000L).toInt()
+                raw >= 100_000L -> ((raw + 500L) / 1_000L).coerceIn(0L, 10_000L).toInt()
+                else -> raw.coerceIn(0L, 10_000L).toInt()
+            }
         }
     }
 }
@@ -206,11 +207,11 @@ object AccelIoctlBridge {
             deviceId = raw[0].toInt(),
             revision = raw[1].toInt(),
             maxClockHz = raw[2].coerceAtLeast(0L),
-            maxContexts = raw[3].toInt().coerceAtLeast(0),
+            maxContexts = raw[3].coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
             fwApiVersionRaw = raw[4].coerceAtLeast(0L),
             engineHeartbeat = raw[5].coerceAtLeast(0L),
             tileConfig = raw[6].coerceAtLeast(0L),
-            activeContexts = raw.getOrNull(7)?.toInt()?.coerceAtLeast(0) ?: 0,
+            activeContexts = raw.getOrNull(7)?.coerceIn(0L, Int.MAX_VALUE.toLong())?.toInt() ?: 0,
             liveDpuClockRaw = raw.getOrNull(8) ?: -1L,
             liveNceClockRaw = raw.getOrNull(9) ?: -1L,
             hasLiveClockIoctl = (raw.getOrNull(10) ?: 0L) != 0L,

@@ -373,6 +373,13 @@ Java_com_droid_corewatch_data_AccelIoctlBridge_nativeQueryIvpuParams(
     pthread_mutex_unlock(&g_msMutex);
 
     if (heartbeatOnly) {
+        if (!ctxOk) {
+            close(fd);
+            pthread_mutex_lock(&g_msMutex);
+            cw_close_metric_streamer_locked();
+            pthread_mutex_unlock(&g_msMutex);
+            return NULL;
+        }
         if (activeContexts > 0) {
             struct cw_drm_ivpu_param hb = { .param = CW_DRM_IVPU_PARAM_ENGINE_HEARTBEAT, .index = 0, .value = 0 };
             if (ioctl(fd, CW_DRM_IOCTL_IVPU_GET_PARAM, &hb) == 0) {

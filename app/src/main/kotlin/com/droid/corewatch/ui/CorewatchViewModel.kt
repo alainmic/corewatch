@@ -468,6 +468,7 @@ class CorewatchViewModel internal constructor(
     private fun onPermissionsUpdatedLocked() {
         if (cleared) return
         collector.invalidateGraphicsStatsCache()
+        collector.invalidateThermalAndExitInfoCaches()
         collector.invalidateWifiCaches()
         collector.invalidateUsbCaches()
         collector.invalidateBluetoothCaches()

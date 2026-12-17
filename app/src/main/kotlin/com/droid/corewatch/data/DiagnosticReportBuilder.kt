@@ -276,10 +276,23 @@ object DiagnosticReportBuilder {
                 ),
             )
             val wifiCap = snapshot.wifi.capabilities
+            val isBeaconDerivedRegion =
+                wifiCap.countryCodeSource.contains("802.11d", ignoreCase = true) ||
+                    wifiCap.countryCodeSource.contains("AP Beacon", ignoreCase = true)
+            val reportCountryCode = if (isBeaconDerivedRegion) {
+                "Omitted"
+            } else {
+                SysfsParsers.sanitizeSensorName(wifiCap.countryCode, "Unknown")
+            }
+            val reportCountrySource = if (isBeaconDerivedRegion) {
+                "AP Beacon omitted"
+            } else {
+                SysfsParsers.sanitizeSensorName(wifiCap.countryCodeSource, "Unavailable")
+            }
             val sixGhzToken = when {
                 !wifiCap.is6GhzHardwareCapable -> "Unsupported"
                 !wifiCap.supports6Ghz && wifiCap.sixGhzStatus == SixGhzSupportStatus.OS_CONFIG_DISABLED -> "Disabled(OS)"
-                !wifiCap.supports6Ghz -> "Blocked(${SysfsParsers.sanitizeSensorName(wifiCap.countryCode, "Reg")})"
+                !wifiCap.supports6Ghz -> "Blocked(${if (isBeaconDerivedRegion) "Reg" else SysfsParsers.sanitizeSensorName(wifiCap.countryCode, "Reg")})"
                 else -> "${wifiCap.band6Ghz.usableCount}/${wifiCap.band6Ghz.allowedCount}"
             }
             val regChannelsSummary = if (wifiCap.channelQuerySucceeded) {
@@ -300,8 +313,8 @@ object DiagnosticReportBuilder {
                     SysfsParsers.sanitizeSensorName(wifiCap.maxGenerationLabel, "Unknown"),
                     SysfsParsers.sanitizeSensorName(wifiCap.supportedBandsSummary, "Unknown"),
                     SysfsParsers.sanitizeSensorName(wifiCap.maxPhySpeedSummary, "N/A"),
-                    SysfsParsers.sanitizeSensorName(wifiCap.countryCode, "Unknown"),
-                    SysfsParsers.sanitizeSensorName(wifiCap.countryCodeSource, "Unavailable"),
+                    reportCountryCode,
+                    reportCountrySource,
                     regChannelsSummary,
                     sixGhzWarnFlag,
                 ),

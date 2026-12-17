@@ -2360,6 +2360,7 @@ class CorewatchDataUnitTest {
         for (line in lines) {
             assertTrue(filter.accept(line, sb))
         }
+        filter.finish(sb)
         assertTrue(sb.length < TelemetryCollector.WIFI_DUMPSYS_MAX_CHARS)
 
         val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(sb.toString())
@@ -2375,5 +2376,129 @@ class CorewatchDataUnitTest {
         assertTrue(iwlwifiOnly.mentionsIwlwifi)
         assertTrue(TelemetryCollector.hasUsefulWifiDumpsysMetadata(iwlwifiOnly))
         assertFalse(TelemetryCollector.hasUsefulWifiDumpsysMetadata(WifiDumpsysRegMetadata()))
+    }
+
+    @Test
+    fun clockOverflowSanitizerBeaconRedactionAndWifiCountryRingWorkCorrectly() {
+        // 1. 64-bit clamping prevents Long->Int wrap/overflow on huge clock or context counts.
+        assertEquals(10_000, IvpuParamInfo.normalizeRawClockToMhz(Long.MAX_VALUE))
+        assertEquals(10_000, IvpuParamInfo.normalizeRawClockToMhz(4_294_967_300_000_000L))
+        val hugeIvpu = AccelIoctlBridge.parseIvpuParamsArray(
+            longArrayOf(
+                0xB03EL,
+                0L,
+                Long.MAX_VALUE,
+                Long.MAX_VALUE,
+                0L,
+                0L,
+                0L,
+                4_294_967_300L,
+                Long.MAX_VALUE,
+                4_294_967_300_000_000L,
+                1L,
+            ),
+        )!!
+        assertEquals(Int.MAX_VALUE, hugeIvpu.maxClockMhz)
+        assertEquals(Int.MAX_VALUE, hugeIvpu.maxContexts)
+        assertEquals(Int.MAX_VALUE, hugeIvpu.activeContexts)
+        assertEquals(10_000, hugeIvpu.liveDpuClockMhz)
+        assertEquals(10_000, hugeIvpu.liveNceClockMhz)
+        val overflowSysfsNpu = SysfsParsers.parseNpuTelemetry(
+            attrs = mapOf(
+                "npu_max_frequency_mhz" to "4294967300000000",
+                "npu_current_frequency_mhz" to Long.MAX_VALUE.toString(),
+            ),
+            drmVersion = DrmVersionInfo("intel_vpu", "Intel NPU", "1.0.0"),
+            ivpuParams = null,
+            sysfsCountersReadable = true,
+        )
+        assertEquals(10_000, overflowSysfsNpu.maxFreqMhz)
+        assertEquals(10_000, overflowSysfsNpu.currentFreqMhz)
+
+        // 2. sanitizeSensorName strips C1 controls, Unicode line/paragraph separators, and BiDi
+        // format chars; USB SuperSpeed downgrade messages use the sanitized usbVersionBcd.
+        assertEquals(
+            "Sensor A B C",
+            SysfsParsers.sanitizeSensorName("Sensor\u0085A\u2028B\u2029\u202EC\u009B"),
+        )
+        val usbSnap = UsbPeripheralParsers.buildUsbTopologySnapshot(
+            rawDevices = listOf(
+                UsbPeripheralParsers.RawSysfsUsbDevice(
+                    id = "1-2",
+                    canonicalPath = "/sys/devices/pci0000:00/0000:00:14.0/usb1/1-2",
+                    vendorId = 0x0BDA,
+                    productId = 0x8156,
+                    deviceClassCode = 0x00,
+                    usbVersionBcd = "3.20\u202E|bad",
+                    speedMbps = 480f,
+                    txLanes = 1,
+                    rxLanes = 1,
+                    maxPowerMa = 200,
+                    bmAttributesHex = 0xA0,
+                    removable = "removable",
+                    manufacturer = "Realtek",
+                    product = "USB 2.5G NIC",
+                    interfaces = listOf(
+                        UsbPeripheralParsers.RawSysfsUsbInterface(
+                            interfaceNumber = 0,
+                            classCode = 0xFF,
+                            subClassCode = 0,
+                            protocolCode = 0,
+                            endpointCount = 3,
+                            driverName = "r8152",
+                            interfaceLabel = "Vendor NIC",
+                        ),
+                    ),
+                ),
+            ),
+            correlatedByVidPid = emptyMap(),
+            hasDumpPermission = false,
+        )
+        val msg = usbSnap.nodes.single().healthMessage.orEmpty()
+        assertTrue(msg.contains("USB 3.20_bad"))
+        assertFalse(msg.contains('\u202E'))
+        assertFalse(msg.contains('|'))
+
+        // 3. WifiDumpsysLineFilter retains the latest mCountryCodeFromDriver transition after >32
+        // earlier lines without requiring a summary line.
+        val countryFilter = TelemetryCollector.WifiDumpsysLineFilter(TelemetryCollector.WIFI_DUMPSYS_MAX_CHARS)
+        val countrySb = StringBuilder()
+        repeat(40) { idx ->
+            assertTrue(
+                countryFilter.accept(
+                    "2026-12-17 12:00:00.$idx ActiveModeWarden: mCountryCodeFromDriverUS event=$idx",
+                    countrySb,
+                ),
+            )
+        }
+        assertTrue(
+            countryFilter.accept(
+                "2026-12-17 12:05:00.000 ActiveModeWarden: mCountryCodeFromDriverJP event=final",
+                countrySb,
+            ),
+        )
+        countryFilter.finish(countrySb)
+        val transitionMeta = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(countrySb.toString())
+        assertEquals("JP" to "Driver RegDomain (dumpsys)", transitionMeta.countryAndSource)
+
+        // 4. DiagnosticReportBuilder omits 802.11d AP Beacon-derived region codes from exports.
+        val beaconReport = DiagnosticReportBuilder.buildMarkdownReport(
+            SystemTelemetrySnapshot(
+                wifi = WifiTelemetrySnapshot(
+                    capabilities = WifiRadioCapabilities(
+                        isCapabilitiesQueried = true,
+                        channelQuerySucceeded = true,
+                        is6GhzHardwareCapable = true,
+                        supports6Ghz = false,
+                        countryCode = "JP",
+                        countryCodeSource = "802.11d AP Beacon",
+                    ),
+                ),
+            ),
+        )
+        assertTrue(beaconReport.contains("Region `Omitted` [`AP Beacon omitted`]"))
+        assertTrue(beaconReport.contains("6G `Blocked(Reg)`"))
+        assertFalse(beaconReport.contains("802.11d"))
+        assertFalse(beaconReport.contains("`JP`"))
     }
 }

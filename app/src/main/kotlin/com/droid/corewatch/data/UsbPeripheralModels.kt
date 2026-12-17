@@ -576,10 +576,12 @@ object UsbPeripheralParsers {
                 correlated = corr,
             )
             val downstreamMa = downstreamBusMaByParent[raw.id] ?: 0
+            val cleanUsbVersionBcd = SysfsParsers.sanitizeSensorName(raw.usbVersionBcd, "")
             val (health, healthMsg, passiveNote) = evaluateNodeHealth(
                 raw = raw,
                 category = category,
                 cleanProduct = cleanProduct,
+                usbVersionBcd = cleanUsbVersionBcd,
                 isSelfPowered = selfPowered,
                 downstreamRequestedMa = downstreamMa,
                 anySuperSpeedActive = anySuperSpeedActive,
@@ -597,7 +599,7 @@ object UsbPeripheralParsers {
                 vidPidHex = vidPidHex,
                 productName = cleanProduct.ifEmpty { category.label },
                 vendorName = vendorName,
-                usbVersionBcd = SysfsParsers.sanitizeSensorName(raw.usbVersionBcd, "2.00"),
+                usbVersionBcd = cleanUsbVersionBcd.ifEmpty { "2.00" },
                 deviceClassCode = raw.deviceClassCode and 0xFF,
                 negotiatedSpeedMbps = raw.speedMbps,
                 speedBadgeLabel = speedBadge,
@@ -1005,6 +1007,7 @@ object UsbPeripheralParsers {
         raw: RawSysfsUsbDevice,
         category: UsbNodeCategory,
         cleanProduct: String,
+        usbVersionBcd: String,
         isSelfPowered: Boolean,
         downstreamRequestedMa: Int,
         anySuperSpeedActive: Boolean,
@@ -1046,7 +1049,7 @@ object UsbPeripheralParsers {
             val speedStr = formatUsbSpeed(raw.speedMbps).first
             return Triple(
                 UsbHealthStatus.SpeedBottleneck,
-                "SuperSpeed Downgrade: Device supports USB ${raw.usbVersionBcd.trim().ifEmpty { "3.x" }} (5+ Gbps) but negotiated $speedStr. Inspect for a USB 2.0 charge-only cable, a USB 2.0 hub port, or a 4-lane DisplayPort Alt-Mode pin split.",
+                "SuperSpeed Downgrade: Device supports USB ${usbVersionBcd.ifEmpty { "3.x" }} (5+ Gbps) but negotiated $speedStr. Inspect for a USB 2.0 charge-only cable, a USB 2.0 hub port, or a 4-lane DisplayPort Alt-Mode pin split.",
                 null,
             )
         }

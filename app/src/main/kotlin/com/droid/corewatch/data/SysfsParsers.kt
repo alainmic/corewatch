@@ -296,7 +296,8 @@ object SysfsParsers {
             for (ch in raw.trim()) {
                 if (length >= 64) break
                 when {
-                    ch < ' ' || ch == '\u007f' -> append(' ')
+                    Character.isISOControl(ch) || ch == '\u2028' || ch == '\u2029' -> append(' ')
+                    Character.getType(ch) == Character.FORMAT.toInt() -> Unit
                     ch == '|' || ch == '`' || ch == '<' || ch == '>' -> append('_')
                     else -> append(ch)
                 }
@@ -767,11 +768,12 @@ object SysfsParsers {
         if (raw.isNullOrBlank()) return null
         val v = raw.trim().toLongOrNull() ?: return null
         if (v < 0L) return null
-        return when {
-            v >= 100_000_000L -> (v / 1_000_000L).toInt() // Hz -> MHz
-            v >= 100_000L -> (v / 1_000L).toInt() // kHz -> MHz
-            else -> v.toInt() // Already MHz
+        val mhz = when {
+            v >= 100_000_000L -> v / 1_000_000L // Hz -> MHz
+            v >= 100_000L -> v / 1_000L // kHz -> MHz
+            else -> v // Already MHz
         }
+        return mhz.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
     }
 
     private val THROTTLE_REASON_LABELS = mapOf(
