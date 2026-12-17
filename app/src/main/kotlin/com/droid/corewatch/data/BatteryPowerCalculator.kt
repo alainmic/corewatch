@@ -156,8 +156,7 @@ object BatteryPowerCalculator {
             else -> String.format(Locale.US, "%+.1f W", signedWatts)
         }
         val statusSummary = when {
-            (isExternallySustained && clampedLevel >= 100) ||
-                (isPluggedIn && batteryStatus == BATTERY_STATUS_FULL) ->
+            isExternallySustained && (clampedLevel >= 100 || batteryStatus == BATTERY_STATUS_FULL) ->
                 "Full (${source.label})"
             isPluggedIn && batteryStatus == BATTERY_STATUS_NOT_CHARGING && isChargeLimited ->
                 "$formattedWatts (Adaptive Charge Limit · ${source.label})"

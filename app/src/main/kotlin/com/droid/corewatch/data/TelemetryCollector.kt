@@ -992,9 +992,11 @@ class TelemetryCollector(
             0f
         }
 
-        val rawCurrentNow = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        val rawCurrentNow = runCatching { bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) }
+            .getOrNull()
             ?.takeIf { it != Long.MIN_VALUE }
-        val rawCurrentAvg = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE)
+        val rawCurrentAvg = runCatching { bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE) }
+            .getOrNull()
             ?.takeIf { it != Long.MIN_VALUE }
         val currentNow = when {
             rawCurrentNow != null && rawCurrentNow != 0L -> rawCurrentNow
@@ -1003,8 +1005,10 @@ class TelemetryCollector(
             else -> Long.MIN_VALUE
         }
 
-        val energyNwh = bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER) ?: Long.MIN_VALUE
-        val chargeUah = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) ?: 0
+        val energyNwh = runCatching { bm?.getLongProperty(BatteryManager.BATTERY_PROPERTY_ENERGY_COUNTER) }
+            .getOrNull() ?: Long.MIN_VALUE
+        val chargeUah = runCatching { bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) }
+            .getOrNull() ?: 0
 
         return BatteryPowerCalculator.computeSnapshot(
             levelPercent = pct,

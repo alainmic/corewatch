@@ -254,6 +254,9 @@ static int cw_drain_metric_streamer_locked(uint64_t *outDpu, uint64_t *outNce) {
             g_curStreamDpuRaw = dpu;
             g_curStreamNceRaw = nce;
         }
+    } else {
+        g_curStreamDpuRaw = 0;
+        g_curStreamNceRaw = 0;
     }
 
     *outDpu = (intervalPeakDpu > 0) ? intervalPeakDpu : g_curStreamDpuRaw;

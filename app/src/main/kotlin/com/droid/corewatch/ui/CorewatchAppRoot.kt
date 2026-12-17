@@ -538,6 +538,7 @@ private fun UsbPeripheralsTabHost(
             s.showInternalUsbDevices,
             s.collapsedUsbNodeIds,
             s.snapshot.usbPeripherals,
+            s.snapshot.battery.statusSummary,
         )
     }
     UsbPeripheralsTab(

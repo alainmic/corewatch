@@ -2681,6 +2681,27 @@ class CorewatchDataUnitTest {
     }
 
     @Test
+    fun batteryPowerCalculatorReportsDischargingWhenFullStatusHasNegativeCurrent() {
+        val fullNetNegative = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 100,
+            isCharging = false,
+            pluggedType = 1,
+            rawVoltage = 12_600,
+            rawCurrentNow = -500_000L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_FULL,
+        )
+        assertFalse(fullNetNegative.isExternallySustained)
+        assertTrue(fullNetNegative.watts < 0f)
+        assertTrue(fullNetNegative.currentMa < 0f)
+        assertTrue(fullNetNegative.statusSummary.contains("Discharging"))
+        assertFalse(fullNetNegative.statusSummary.contains("Full"))
+    }
+
+    @Test
     fun graphicsStatsTrackerEvictsExpiredStreamsAndParserCapsPackages() {
         val tracker = VrrAndFrameWindowTracker(windowHorizonMs = 300_000L)
         val k1 = GraphicsStatsKey(10101, "com.example.one", 1L, 1_000L)
