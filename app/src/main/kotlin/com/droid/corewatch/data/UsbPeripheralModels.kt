@@ -411,9 +411,7 @@ object UsbPeripheralParsers {
                 val cls = readSmallAttr(entry, "bInterfaceClass")?.toIntOrNull(16) ?: 0
                 val sub = readSmallAttr(entry, "bInterfaceSubClass")?.toIntOrNull(16) ?: 0
                 val pro = readSmallAttr(entry, "bInterfaceProtocol")?.toIntOrNull(16) ?: 0
-                val eps = readSmallAttr(entry, "bNumEndpoints")?.toIntOrNull(16)
-                    ?: readSmallAttr(entry, "bNumEndpoints")?.toIntOrNull()
-                    ?: 0
+                val eps = readSmallAttr(entry, "bNumEndpoints")?.toIntOrNull(16) ?: 0
                 val drv = runCatching {
                     val link = File(entry, "driver")
                     if (link.exists()) link.canonicalFile.name else ""

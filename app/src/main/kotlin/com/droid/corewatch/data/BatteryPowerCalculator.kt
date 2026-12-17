@@ -29,6 +29,7 @@ data class BatterySnapshot(
     val statusSummary: String,
     val isPluggedIn: Boolean = isCharging,
     val isCurrentAvailable: Boolean = true,
+    val isExternallySustained: Boolean = isCharging || isPluggedIn,
 ) {
     val absWatts: Float get() = abs(watts)
 
@@ -103,23 +104,23 @@ object BatteryPowerCalculator {
 
         val isPausedOnExternalPower = isPluggedIn &&
             (batteryStatus == BATTERY_STATUS_NOT_CHARGING || batteryStatus == BATTERY_STATUS_FULL)
-        val effectiveCharging = isCharging && !isPausedOnExternalPower
+        val effectiveCharging =
+            isCharging && !isPausedOnExternalPower && batteryStatus != BATTERY_STATUS_DISCHARGING
 
         val rawWatts = (voltageMv.toDouble() / 1_000.0) * (currentMaMagnitude.toDouble() / 1_000.0)
         val clampedAbsWatts = rawWatts.toFloat().coerceIn(0f, MAX_REASONABLE_WATTS)
-        val isNetNegativeOnExternal = isPausedOnExternalPower && rawCurrentNow < 0L
+        val isNetNegativeOnExternal = isPausedOnExternalPower && currentAvailable && rawCurrentNow < 0L
+        val isExternallySustained =
+            effectiveCharging || (isPausedOnExternalPower && !isNetNegativeOnExternal)
         val signedWatts = when {
             !currentAvailable || clampedAbsWatts < 0.05f -> 0f
-            isNetNegativeOnExternal || batteryStatus == BATTERY_STATUS_DISCHARGING ->
-                -((clampedAbsWatts * 10f).roundToInt() / 10f)
-            effectiveCharging || isPluggedIn -> ((clampedAbsWatts * 10f).roundToInt() / 10f)
+            isExternallySustained -> ((clampedAbsWatts * 10f).roundToInt() / 10f)
             else -> -((clampedAbsWatts * 10f).roundToInt() / 10f)
         }
 
         val signedCurrentMa = when {
             !currentAvailable || currentMaMagnitude < 0.5f -> 0f
-            isNetNegativeOnExternal || batteryStatus == BATTERY_STATUS_DISCHARGING -> -currentMaMagnitude
-            effectiveCharging || isPluggedIn -> currentMaMagnitude
+            isExternallySustained -> currentMaMagnitude
             else -> -currentMaMagnitude
         }
         val tempC = if (rawTemperatureTenthsC in -400..1500) {
@@ -155,7 +156,8 @@ object BatteryPowerCalculator {
             else -> String.format(Locale.US, "%+.1f W", signedWatts)
         }
         val statusSummary = when {
-            (effectiveCharging || isPluggedIn) && (batteryStatus == BATTERY_STATUS_FULL || clampedLevel >= 100) ->
+            (isExternallySustained && clampedLevel >= 100) ||
+                (isPluggedIn && batteryStatus == BATTERY_STATUS_FULL) ->
                 "Full (${source.label})"
             isPluggedIn && batteryStatus == BATTERY_STATUS_NOT_CHARGING && isChargeLimited ->
                 "$formattedWatts (Adaptive Charge Limit · ${source.label})"
@@ -185,6 +187,7 @@ object BatteryPowerCalculator {
             statusSummary = statusSummary,
             isPluggedIn = isPluggedIn,
             isCurrentAvailable = currentAvailable,
+            isExternallySustained = isExternallySustained,
         )
     }
 

@@ -149,6 +149,8 @@ data class PackageGraphicsStatsRecord(
  * Pure, zero-regex parser for `dumpsys graphicsstats` text output.
  */
 object GraphicsStatsParsers {
+    private const val MAX_DUMPSYS_LINES = 45_000
+    private const val MAX_PARSED_RECORDS = 512
 
     fun parseDumpsysGraphicsStats(rawText: String): List<PackageGraphicsStatsRecord> {
         if (rawText.isBlank()) return emptyList()
@@ -204,7 +206,11 @@ object GraphicsStatsParsers {
                     gpuHistogramMsCounts = gpuHist,
                 )
                 val existing = mergedByKey[key]
-                mergedByKey[key] = if (existing == null) rec else mergeRecords(existing, rec)
+                if (existing != null) {
+                    mergedByKey[key] = mergeRecords(existing, rec)
+                } else if (mergedByKey.size < MAX_PARSED_RECORDS) {
+                    mergedByKey[key] = rec
+                }
             }
             hasUid = false
             hasPkg = false
@@ -226,7 +232,7 @@ object GraphicsStatsParsers {
             gpuHist = emptyMap()
         }
 
-        for (rawLine in rawText.lineSequence()) {
+        for (rawLine in rawText.lineSequence().take(MAX_DUMPSYS_LINES)) {
             val line = rawLine.trim()
             if (line.isEmpty()) {
                 if (hasPkg) flushCurrent()
@@ -574,6 +580,9 @@ class VrrAndFrameWindowTracker(
         }
     }
 
+    internal fun trackedGraphicsStatsStreamCountForTesting(): Int =
+        synchronized(lock) { prevGraphicsStatsByKey.size }
+
     private fun clearGraphicsStatsLocked() {
         sysFrameBuckets.clear()
         prevGraphicsStatsByKey.clear()
@@ -774,6 +783,7 @@ class VrrAndFrameWindowTracker(
                 pkgs.add(key.packageName)
             }
             graphicsStatsLastDumpWallNs = nextDumpMaxWallNs
+            prevGraphicsStatsByKey.keys.retainAll(merged.keys)
 
             if (sliceEval > 0L) {
                 val bucket = getOrCreateSysBucketLocked(bucketKeyMs, safeNowMs)

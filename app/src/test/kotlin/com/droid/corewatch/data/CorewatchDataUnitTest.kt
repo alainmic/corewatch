@@ -2558,5 +2558,161 @@ class CorewatchDataUnitTest {
         assertEquals(-8.6f, unsignedCurrentDischarging.watts, 0.1f)
         assertEquals(-750f, unsignedCurrentDischarging.currentMa, 0.5f)
         assertTrue(unsignedCurrentDischarging.statusSummary.startsWith("-8.6 W (Discharging"))
+        assertFalse(pluggedDischarging.isExternallySustained)
+        assertFalse(unsignedCurrentDischarging.isExternallySustained)
+    }
+
+    @Test
+    fun diagnosticReportBuilderRedactsMacBearingInterfacesWhilePreservingStandardNames() {
+        val connectedReport = DiagnosticReportBuilder.buildMarkdownReport(
+            SystemTelemetrySnapshot(
+                wifi = WifiTelemetrySnapshot(isConnected = true, interfaceName = "wlxAABBCCDDEEFF"),
+                ethernet = EthernetTelemetrySnapshot(isConnected = true, interfaceName = "enx00e04c680001"),
+                activeDefaultRouteSummary = "Ethernet (enx00e04c680001)",
+            ),
+        )
+        assertTrue(connectedReport.contains("`wlx-redacted`"))
+        assertTrue(connectedReport.contains("`enx-redacted`"))
+        assertFalse(connectedReport.contains("AABBCCDDEEFF"))
+        assertFalse(connectedReport.contains("00e04c680001"))
+
+        val disconnectedRouteReport = DiagnosticReportBuilder.buildMarkdownReport(
+            SystemTelemetrySnapshot(
+                wifi = WifiTelemetrySnapshot(isConnected = true, interfaceName = "wwx0123456789ab"),
+                ethernet = EthernetTelemetrySnapshot(isConnected = false, interfaceName = "None"),
+                activeDefaultRouteSummary = "Ethernet (enx00e04c680001)",
+            ),
+        )
+        assertTrue(disconnectedRouteReport.contains("`wwx-redacted`"))
+        assertTrue(disconnectedRouteReport.contains("Active Route: `Ethernet (enx-redacted)`"))
+        assertFalse(disconnectedRouteReport.contains("0123456789ab"))
+        assertFalse(disconnectedRouteReport.contains("00e04c680001"))
+
+        val standardReport = DiagnosticReportBuilder.buildMarkdownReport(
+            SystemTelemetrySnapshot(
+                wifi = WifiTelemetrySnapshot(isConnected = true, interfaceName = "wlan0"),
+                ethernet = EthernetTelemetrySnapshot(isConnected = true, interfaceName = "eth0"),
+                activeDefaultRouteSummary = "Ethernet (eth0)",
+            ),
+        )
+        assertTrue(standardReport.contains("`wlan0`"))
+        assertTrue(standardReport.contains("`eth0`"))
+    }
+
+    @Test
+    fun batteryPowerCalculatorComputesIsExternallySustainedAndUnknownStatusSignConsistently() {
+        val charging = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 60,
+            isCharging = true,
+            pluggedType = 1,
+            rawVoltage = 11_400,
+            rawCurrentNow = 2_000_000L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_CHARGING,
+        )
+        assertTrue(charging.isExternallySustained)
+        assertTrue(charging.watts > 0f)
+
+        val fullZeroCurrent = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 100,
+            isCharging = false,
+            pluggedType = 1,
+            rawVoltage = 12_600,
+            rawCurrentNow = 0L,
+            rawTemperatureTenthsC = 280,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_FULL,
+        )
+        assertTrue(fullZeroCurrent.isExternallySustained)
+        assertEquals("Full (USB-C PD / AC)", fullZeroCurrent.statusSummary)
+
+        val pausedUnavailableCurrent = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 80,
+            isCharging = false,
+            pluggedType = 1,
+            rawVoltage = 12_000,
+            rawCurrentNow = Long.MIN_VALUE,
+            rawTemperatureTenthsC = 290,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_NOT_CHARGING,
+        )
+        assertTrue(pausedUnavailableCurrent.isExternallySustained)
+        assertEquals(0f, pausedUnavailableCurrent.watts, 0.001f)
+
+        val pausedNetNegative = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 50,
+            isCharging = false,
+            pluggedType = 2,
+            rawVoltage = 11_400,
+            rawCurrentNow = -500_000L,
+            rawTemperatureTenthsC = 310,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_NOT_CHARGING,
+        )
+        assertFalse(pausedNetNegative.isExternallySustained)
+        assertTrue(pausedNetNegative.watts < 0f)
+        assertTrue(pausedNetNegative.currentMa < 0f)
+
+        val pluggedUnknownNotCharging = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 50,
+            isCharging = false,
+            pluggedType = 1,
+            rawVoltage = 11_400,
+            rawCurrentNow = 750_000L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 10,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_UNKNOWN,
+        )
+        assertFalse(pluggedUnknownNotCharging.isExternallySustained)
+        assertEquals(-8.6f, pluggedUnknownNotCharging.watts, 0.1f)
+        assertEquals(-750f, pluggedUnknownNotCharging.currentMa, 0.5f)
+        assertTrue(pluggedUnknownNotCharging.statusSummary.startsWith("-8.6 W (Discharging"))
+    }
+
+    @Test
+    fun graphicsStatsTrackerEvictsExpiredStreamsAndParserCapsPackages() {
+        val tracker = VrrAndFrameWindowTracker(windowHorizonMs = 300_000L)
+        val k1 = GraphicsStatsKey(10101, "com.example.one", 1L, 1_000L)
+        val k2 = GraphicsStatsKey(10102, "com.example.two", 1L, 1_000L)
+        val k3 = GraphicsStatsKey(10103, "com.example.three", 1L, 2_000L)
+        tracker.recordGraphicsStatsSample(
+            nowElapsedMs = 1_000L,
+            records = listOf(
+                PackageGraphicsStatsRecord(key = k1, statsEndNs = 1_500L, totalFrames = 10L),
+                PackageGraphicsStatsRecord(key = k2, statsEndNs = 1_500L, totalFrames = 20L),
+                PackageGraphicsStatsRecord(key = k3, statsEndNs = 2_500L, totalFrames = 30L),
+            ),
+        )
+        assertEquals(3, tracker.trackedGraphicsStatsStreamCountForTesting())
+
+        tracker.recordGraphicsStatsSample(
+            nowElapsedMs = 3_000L,
+            records = listOf(PackageGraphicsStatsRecord(key = k3, statsEndNs = 3_500L, totalFrames = 45L)),
+        )
+        assertEquals(1, tracker.trackedGraphicsStatsStreamCountForTesting())
+
+        val bigDump = buildString {
+            repeat(600) { i ->
+                appendLine("UID: ${10_000 + i}")
+                appendLine("Package: com.example.pkg$i")
+                appendLine("Version: 1")
+                appendLine("Stats since: 1000")
+                appendLine("Total frames rendered: 10")
+                appendLine()
+            }
+        }
+        val parsed = GraphicsStatsParsers.parseDumpsysGraphicsStats(bigDump)
+        assertEquals(512, parsed.size)
     }
 }

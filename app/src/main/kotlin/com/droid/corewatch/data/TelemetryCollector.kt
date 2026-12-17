@@ -219,6 +219,8 @@ class TelemetryCollector(
     @Volatile
     private var wifiDumpsysRefreshInFlight: Boolean = false
     @Volatile
+    private var wifiDumpDenied: Boolean = false
+    @Volatile
     private var cachedDumpsysWifiMeta: WifiDumpsysRegMetadata = WifiDumpsysRegMetadata()
     @Volatile
     private var cachedWifiOverlayFlags: Pair<Boolean?, Boolean?>? = null
@@ -326,6 +328,8 @@ class TelemetryCollector(
     private var lastGfxStatsSampleElapsedMs: Long = 0L
     @Volatile
     private var gfxStatsRefreshInFlight: Boolean = false
+    @Volatile
+    private var graphicsStatsDumpDenied: Boolean = false
     @Volatile
     private var gfxStatsGeneration: Long = 0L
     @Volatile
@@ -549,6 +553,7 @@ class TelemetryCollector(
     fun resetWindowCounters() {
         synchronized(privilegedCacheLock) {
             gfxStatsGeneration += 1L
+            graphicsStatsDumpDenied = false
             lastGfxStatsSampleElapsedMs = 0L
             vrrAndFrameTracker.reset()
         }
@@ -561,6 +566,7 @@ class TelemetryCollector(
     }
 
     fun invalidateGraphicsStatsCache() {
+        graphicsStatsDumpDenied = false
         lastGfxStatsSampleElapsedMs = 0L
     }
 
@@ -572,6 +578,7 @@ class TelemetryCollector(
     }
 
     fun invalidateWifiCaches() {
+        wifiDumpDenied = false
         lastWifiCapSampleElapsedMs = 0L
         lastWifiScanSampleElapsedMs = 0L
         lastWifiDumpsysSampleElapsedMs = 0L
@@ -671,7 +678,7 @@ class TelemetryCollector(
         val caffeineEval = CaffeinePolicy.evaluate(
             config = caffeineConfig,
             batteryPercent = battery.levelPercent,
-            isCharging = battery.isCharging || battery.isPluggedIn,
+            isCharging = battery.isExternallySustained,
             externalDisplayCount = displays.count { !it.isBuiltIn },
             nowElapsedMs = nowElapsedMs,
         )
@@ -1786,7 +1793,7 @@ class TelemetryCollector(
             }
             return
         }
-        if (wifiDumpsysRefreshInFlight) return
+        if (wifiDumpDenied || wifiDumpsysRefreshInFlight) return
         val dt = nowElapsedMs - lastWifiDumpsysSampleElapsedMs
         if (lastWifiDumpsysSampleElapsedMs != 0L && dt in 0L until 15_000L) return
         wifiDumpsysRefreshInFlight = true
@@ -1795,22 +1802,38 @@ class TelemetryCollector(
             btStackExecutor.execute {
                 try {
                     val lineFilter = WifiDumpsysLineFilter(WIFI_DUMPSYS_MAX_CHARS)
+                    var denied = false
                     val filtered = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "wifi"),
                         maxLines = 30_000,
                         maxChars = WIFI_DUMPSYS_MAX_CHARS,
-                        onFinish = { sb -> lineFilter.finish(sb) },
+                        onFinish = { sb -> if (!denied) lineFilter.finish(sb) },
                     ) { line, sb ->
-                        lineFilter.accept(line, sb)
+                        if (line.contains("Permission Denial", ignoreCase = true) ||
+                            line.contains("Can't find service", ignoreCase = true)
+                        ) {
+                            denied = true
+                            false
+                        } else {
+                            lineFilter.accept(line, sb)
+                        }
                     }
-                    val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(filtered)
-                    if (hasUsefulWifiDumpsysMetadata(parsed)) {
+                    if (denied) {
+                        wifiDumpDenied = true
                         synchronized(privilegedCacheLock) {
-                            if (!closed.get() && hasDumpPermission()) {
-                                val prev = cachedDumpsysWifiMeta
-                                cachedDumpsysWifiMeta = parsed
-                                if (parsed != prev) {
-                                    lastWifiCapSampleElapsedMs = 0L
+                            cachedDumpsysWifiMeta = WifiDumpsysRegMetadata()
+                            lastWifiCapSampleElapsedMs = 0L
+                        }
+                    } else {
+                        val parsed = WirelessTelemetryParsers.parseWifiDumpsysRegMetadata(filtered)
+                        if (hasUsefulWifiDumpsysMetadata(parsed)) {
+                            synchronized(privilegedCacheLock) {
+                                if (!closed.get() && hasDumpPermission()) {
+                                    val prev = cachedDumpsysWifiMeta
+                                    cachedDumpsysWifiMeta = parsed
+                                    if (parsed != prev) {
+                                        lastWifiCapSampleElapsedMs = 0L
+                                    }
                                 }
                             }
                         }
@@ -3215,7 +3238,7 @@ class TelemetryCollector(
             }
             return
         }
-        if (closed.get() || gfxStatsRefreshInFlight) return
+        if (closed.get() || graphicsStatsDumpDenied || gfxStatsRefreshInFlight) return
         val dt = nowElapsedMs - lastGfxStatsSampleElapsedMs
         if (lastGfxStatsSampleElapsedMs != 0L && dt in 0L until 1_500L) {
             return
@@ -3231,16 +3254,25 @@ class TelemetryCollector(
                         maxLines = 45_000,
                         maxChars = 2_097_152,
                     )
-                    val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(output)
-                    if (records.isNotEmpty()) {
-                        val sampleTs = maxOf(nowElapsedMs, SystemClock.elapsedRealtime())
+                    if (output.contains("Permission Denial", ignoreCase = true) ||
+                        output.contains("Can't find service", ignoreCase = true)
+                    ) {
+                        graphicsStatsDumpDenied = true
                         synchronized(privilegedCacheLock) {
-                            if (!closed.get() && hasGraphicsStatsPermissions() && gen == gfxStatsGeneration) {
-                                vrrAndFrameTracker.recordGraphicsStatsSample(
-                                    nowElapsedMs = sampleTs,
-                                    records = records,
-                                    effectiveHz = effectiveHz,
-                                )
+                            vrrAndFrameTracker.clearGraphicsStatsState()
+                        }
+                    } else {
+                        val records = GraphicsStatsParsers.parseDumpsysGraphicsStats(output)
+                        if (records.isNotEmpty()) {
+                            val sampleTs = maxOf(nowElapsedMs, SystemClock.elapsedRealtime())
+                            synchronized(privilegedCacheLock) {
+                                if (!closed.get() && hasGraphicsStatsPermissions() && gen == gfxStatsGeneration) {
+                                    vrrAndFrameTracker.recordGraphicsStatsSample(
+                                        nowElapsedMs = sampleTs,
+                                        records = records,
+                                        effectiveHz = effectiveHz,
+                                    )
+                                }
                             }
                         }
                     }

@@ -87,6 +87,11 @@ data class SystemTelemetrySnapshot(
  * Generates an anonymized, Markdown-safe hardware & thermal diagnostic report for `Ctrl+Shift+C`.
  */
 object DiagnosticReportBuilder {
+    private val MAC_BEARING_IFACE_REGEX = Regex("""\b(enx|wlx|wwx)[0-9a-fA-F]{12}\b""")
+
+    private fun redactInterfaceMacs(value: String): String =
+        MAC_BEARING_IFACE_REGEX.replace(value) { m -> "${m.groupValues[1]}-redacted" }
+
     fun formatGiB(bytes: Long): String =
         String.format(Locale.US, "%.1f GiB", bytes.coerceAtLeast(0L).toDouble() / (1L shl 30).toDouble())
 
@@ -264,7 +269,7 @@ object DiagnosticReportBuilder {
                 String.format(
                     Locale.US,
                     "| **Wi-Fi Radio & Link** | `%s` (`%s` · `%s` · `%s` · `%d dBm` `%s` · PHY `%s` · RX `%.2f` / TX `%.2f Mbps`) |",
-                    SysfsParsers.sanitizeSensorName(snapshot.wifi.interfaceName, "wlan0"),
+                    SysfsParsers.sanitizeSensorName(redactInterfaceMacs(snapshot.wifi.interfaceName), "wlan0"),
                     SysfsParsers.sanitizeSensorName(snapshot.wifi.wifiStandardLabel, "Disconnected"),
                     SysfsParsers.sanitizeSensorName(snapshot.wifi.routeRoleLabel, "Disconnected"),
                     SysfsParsers.sanitizeSensorName(snapshot.wifi.bandAndChannelLabel, "N/A"),
@@ -327,7 +332,7 @@ object DiagnosticReportBuilder {
                 String.format(
                     Locale.US,
                     "`%s` — `%s` (`%s` · MTU `%s` · `%s` · `%s` · RX `%.2f` / TX `%.2f Mbps` · Total Net RX `%.2f` / TX `%.2f Mbps`)%s",
-                    SysfsParsers.sanitizeSensorName(snapshot.ethernet.interfaceName, "eth0"),
+                    SysfsParsers.sanitizeSensorName(redactInterfaceMacs(snapshot.ethernet.interfaceName), "eth0"),
                     SysfsParsers.sanitizeSensorName(snapshot.ethernet.linkSpeedTierLabel, "Connected"),
                     SysfsParsers.sanitizeSensorName(snapshot.ethernet.routeRoleLabel, "Primary Default Route"),
                     snapshot.ethernet.mtuLabel,
@@ -343,7 +348,7 @@ object DiagnosticReportBuilder {
                 String.format(
                     Locale.US,
                     "`Undocked / Disconnected` (Active Route: `%s` · Total Net RX `%.2f` / TX `%.2f Mbps`)",
-                    SysfsParsers.sanitizeSensorName(snapshot.activeDefaultRouteSummary, "Disconnected"),
+                    SysfsParsers.sanitizeSensorName(redactInterfaceMacs(snapshot.activeDefaultRouteSummary), "Disconnected"),
                     snapshot.network.rxMbps,
                     snapshot.network.txMbps,
                 )

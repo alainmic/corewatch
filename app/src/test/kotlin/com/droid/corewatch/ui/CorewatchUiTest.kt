@@ -3168,19 +3168,25 @@ class CorewatchUiTest {
             org.robolectric.util.ReflectionHelpers.getField<String>(collector, "cachedLogcatCodecKey"),
         )
 
-        // 2. invalidateThermalAndExitInfoCaches() and invalidateWifiCaches() clear sticky denials and
-        // throttle timestamps.
+        // 2. invalidateThermalAndExitInfoCaches(), invalidateWifiCaches(), and
+        // invalidateGraphicsStatsCache() clear sticky denials and throttle timestamps.
         org.robolectric.util.ReflectionHelpers.setField(collector, "thermalDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "exitInfoDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "wifiDumpDenied", true)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "graphicsStatsDumpDenied", true)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastThermalDumpSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastExitInfoDumpSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "lastWifiDumpsysSampleElapsedMs", 5_000L)
+        org.robolectric.util.ReflectionHelpers.setField(collector, "lastGfxStatsSampleElapsedMs", 5_000L)
         org.robolectric.util.ReflectionHelpers.setField(collector, "latestBeaconCountry80211d", "CA")
 
         collector.invalidateThermalAndExitInfoCaches()
         collector.invalidateWifiCaches()
+        collector.invalidateGraphicsStatsCache()
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "thermalDumpDenied"))
         assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "exitInfoDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "wifiDumpDenied"))
+        assertFalse(org.robolectric.util.ReflectionHelpers.getField<Boolean>(collector, "graphicsStatsDumpDenied"))
         assertEquals(
             0L,
             org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastThermalDumpSampleElapsedMs"),
@@ -3192,6 +3198,10 @@ class CorewatchUiTest {
         assertEquals(
             0L,
             org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastWifiDumpsysSampleElapsedMs"),
+        )
+        assertEquals(
+            0L,
+            org.robolectric.util.ReflectionHelpers.getField<Long>(collector, "lastGfxStatsSampleElapsedMs"),
         )
         assertNull(
             org.robolectric.util.ReflectionHelpers.getField<String?>(collector, "latestBeaconCountry80211d"),
@@ -3217,5 +3227,102 @@ class CorewatchUiTest {
         assertFalse(CaffeineController.config.value.autoOnAcCharging)
         assertTrue(CaffeineController.config.value.autoOnExternalDisplay)
         CaffeineController.setAutoRules(app, autoOnAcCharging = false, autoOnExternalDisplay = false)
+    }
+
+    @Test
+    fun pluggedInDischargingRespectsCaffeineLowBatteryCutoffAndDoesNotTriggerAutoAc() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        fun stickyBatteryCtx(status: Int, plugged: Int, level: Int): android.content.Context =
+            object : android.content.ContextWrapper(app) {
+                override fun getApplicationContext(): android.content.Context = this
+
+                override fun registerReceiver(
+                    receiver: android.content.BroadcastReceiver?,
+                    filter: android.content.IntentFilter?,
+                ): android.content.Intent? =
+                    if (receiver == null &&
+                        filter?.hasAction(android.content.Intent.ACTION_BATTERY_CHANGED) == true
+                    ) {
+                        android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                            putExtra(android.os.BatteryManager.EXTRA_STATUS, status)
+                            putExtra(android.os.BatteryManager.EXTRA_PLUGGED, plugged)
+                            putExtra(android.os.BatteryManager.EXTRA_LEVEL, level)
+                            putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                            putExtra(android.os.BatteryManager.EXTRA_VOLTAGE, 11_400)
+                            putExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 300)
+                        }
+                    } else {
+                        super.registerReceiver(receiver, filter)
+                    }
+            }
+
+        // 1. Plugged in, discharging, < 15%: manual Caffeine must trigger low-battery cutoff and
+        // autoOnAcCharging must stay inactive in both TelemetryCollector and CaffeineController.
+        val lowDischargingCtx = stickyBatteryCtx(
+            status = android.os.BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = android.os.BatteryManager.BATTERY_PLUGGED_AC,
+            level = 10,
+        )
+        val manualCfg = CaffeineConfig(duration = CaffeineDuration.Indefinite, activatedAtElapsedMs = 1_000L)
+        val autoAcCfg = CaffeineConfig(autoOnAcCharging = true)
+
+        val lowControllerManual = CaffeineController.evaluateCurrent(
+            context = lowDischargingCtx,
+            config = manualCfg,
+            nowElapsedMs = 2_000L,
+        )
+        assertTrue(lowControllerManual.cutoffTriggered)
+        assertFalse(lowControllerManual.isActive)
+
+        val lowControllerAutoAc = CaffeineController.evaluateCurrent(
+            context = lowDischargingCtx,
+            config = autoAcCfg,
+            nowElapsedMs = 2_000L,
+        )
+        assertFalse(lowControllerAutoAc.isActive)
+        assertEquals("Off", lowControllerAutoAc.activeReason)
+
+        val lowCollector = trackCollector(com.droid.corewatch.data.TelemetryCollector(lowDischargingCtx))
+        val lowCollectorManual = lowCollector.sample(manualCfg, nowElapsedMs = 2_000L)
+        assertTrue(lowCollectorManual.battery.isPluggedIn)
+        assertFalse(lowCollectorManual.battery.isExternallySustained)
+        assertTrue(lowCollectorManual.caffeineEvaluation.cutoffTriggered)
+        assertFalse(lowCollectorManual.caffeineEvaluation.isActive)
+
+        val lowCollectorAutoAc = lowCollector.sample(autoAcCfg, nowElapsedMs = 3_000L)
+        assertFalse(lowCollectorAutoAc.battery.isExternallySustained)
+        assertFalse(lowCollectorAutoAc.caffeineEvaluation.isActive)
+        assertEquals("Off", lowCollectorAutoAc.caffeineEvaluation.activeReason)
+
+        // 2. Plugged in, discharging at 50%: autoOnAcCharging still must NOT activate.
+        val midDischargingCtx = stickyBatteryCtx(
+            status = android.os.BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = android.os.BatteryManager.BATTERY_PLUGGED_USB,
+            level = 50,
+        )
+        assertFalse(
+            CaffeineController.evaluateCurrent(midDischargingCtx, autoAcCfg, nowElapsedMs = 4_000L).isActive,
+        )
+        val midCollector = trackCollector(com.droid.corewatch.data.TelemetryCollector(midDischargingCtx))
+        val midSnap = midCollector.sample(autoAcCfg, nowElapsedMs = 4_000L)
+        assertFalse(midSnap.battery.isExternallySustained)
+        assertFalse(midSnap.caffeineEvaluation.isActive)
+
+        // 3. Plugged in and actively CHARGING at 10%: autoOnAcCharging activates without cutoff.
+        val chargingCtx = stickyBatteryCtx(
+            status = android.os.BatteryManager.BATTERY_STATUS_CHARGING,
+            plugged = android.os.BatteryManager.BATTERY_PLUGGED_AC,
+            level = 10,
+        )
+        val chargingControllerEval =
+            CaffeineController.evaluateCurrent(chargingCtx, autoAcCfg, nowElapsedMs = 5_000L)
+        assertTrue(chargingControllerEval.isActive)
+        assertFalse(chargingControllerEval.cutoffTriggered)
+
+        val chargingCollector = trackCollector(com.droid.corewatch.data.TelemetryCollector(chargingCtx))
+        val chargingSnap = chargingCollector.sample(autoAcCfg, nowElapsedMs = 5_000L)
+        assertTrue(chargingSnap.battery.isExternallySustained)
+        assertTrue(chargingSnap.caffeineEvaluation.isActive)
+        assertFalse(chargingSnap.caffeineEvaluation.cutoffTriggered)
     }
 }

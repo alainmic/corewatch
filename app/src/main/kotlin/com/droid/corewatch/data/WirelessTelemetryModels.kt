@@ -1300,7 +1300,7 @@ object WirelessTelemetryParsers {
         var chanEmpty = false
         var sawIwlwifi = false
 
-        for (line in dumpsysText.lineSequence()) {
+        for (line in dumpsysText.lineSequence().take(30_000)) {
             if (!sawIwlwifi && line.contains("iwlwifi", ignoreCase = true)) {
                 sawIwlwifi = true
             }
@@ -1622,7 +1622,7 @@ object WirelessTelemetryParsers {
         var effectiveMtu = 0
         var sbcBitpoolMax = 0
 
-        for (line in logText.lineSequence()) {
+        for (line in logText.lineSequence().take(40_000)) {
             AIDL_CODEC_REGEX.find(line)?.let { m ->
                 codecName = m.groupValues[1]
                 val bitrateBps = m.groupValues[2].toLongOrNull() ?: 0L
@@ -1735,7 +1735,7 @@ object WirelessTelemetryParsers {
         var hasDumpsys = false
         if (dumpsysText.isNotBlank() && !dumpsysText.contains("Permission Denial", ignoreCase = true)) {
             var section = "NONE"
-            for (rawLine in dumpsysText.lineSequence()) {
+            for (rawLine in dumpsysText.lineSequence().take(40_000)) {
                 val line = rawLine.trim()
                 when {
                     line.startsWith("Profile: HeadsetService") ||
@@ -1869,7 +1869,7 @@ object WirelessTelemetryParsers {
             var logHfpDrops = 0L
             var logLeUnderflows = 0L
             var logLeIsoDrops = 0L
-            for (line in logcatText.lineSequence()) {
+            for (line in logcatText.lineSequence().take(40_000)) {
                 if (line.contains("Dropped media packet", ignoreCase = true) ||
                     line.contains("Dropped oldest frame", ignoreCase = true)
                 ) {

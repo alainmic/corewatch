@@ -121,7 +121,7 @@ object CaffeineController {
         val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
         val isPluggedIn = plugged != 0
         val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-            isPluggedIn ||
+            (isPluggedIn && status != BatteryManager.BATTERY_STATUS_DISCHARGING) ||
             (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
         val dm = appCtx.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val externalDisplayCount = runCatching {
