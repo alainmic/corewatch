@@ -24,6 +24,7 @@ import androidx.compose.ui.test.withKeyDown
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import com.droid.corewatch.MainActivity
@@ -49,6 +50,7 @@ import com.droid.corewatch.ui.theme.ThemeMode
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.isActive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -873,6 +875,7 @@ class CorewatchUiTest {
                     thermalSysfsRoot = missingDir,
                     hwmonSysfsRoot = missingDir,
                     procMemInfoFile = java.io.File(missingDir, "meminfo"),
+                    drmSysfsRoot = missingDir,
                     accelSysfsRoot = missingDir,
                 ),
             )
@@ -880,8 +883,22 @@ class CorewatchUiTest {
             assertTrue(fallbackSnap.cpuCores.isNotEmpty())
             assertEquals(2, fallbackSnap.thermalSensors.size)
             assertTrue(fallbackSnap.memory.totalBytes > 0L)
+            assertEquals("unknown", fallbackSnap.gpu.driverName)
+            assertEquals("GPU", fallbackSnap.gpu.deviceName)
             assertFalse(fallbackSnap.npu.isPresent)
             assertEquals("not-present", fallbackSnap.npu.scalingStateLabel)
+
+            // Verify 0.0 C (EXTRA_TEMPERATURE = 0) is preserved rather than replaced with 31.0 C.
+            @Suppress("DEPRECATION")
+            app.sendStickyBroadcast(
+                android.content.Intent(android.content.Intent.ACTION_BATTERY_CHANGED).apply {
+                    putExtra(android.os.BatteryManager.EXTRA_LEVEL, 50)
+                    putExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                    putExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0)
+                },
+            )
+            val freezingSnap = fallbackCollector.sample(CaffeineConfig(), nowElapsedMs = 4_000L)
+            assertEquals(0.0f, freezingSnap.battery.temperatureCelsius, 0.01f)
         } finally {
             com.droid.corewatch.data.AccelIoctlBridge.testDrmVersionProvider = null
             com.droid.corewatch.data.AccelIoctlBridge.testIvpuParamsProvider = null
@@ -2912,7 +2929,9 @@ class CorewatchUiTest {
             assertTrue(workerThreadNames.all { it == "cw-test-sample-worker" })
             assertTrue(vm.state.value.snapshot.cpuCores.isNotEmpty())
 
+            assertTrue(vm.viewModelScope.isActive)
             vm.clearForTesting()
+            assertFalse(vm.viewModelScope.isActive)
             val collector = org.robolectric.util.ReflectionHelpers.getField<com.droid.corewatch.data.TelemetryCollector>(
                 vm,
                 "collector",

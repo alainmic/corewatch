@@ -23,6 +23,7 @@ import com.droid.corewatch.service.CaffeineController
 import com.droid.corewatch.ui.theme.ThemeMode
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -477,6 +478,7 @@ class CorewatchViewModel internal constructor(
 
     override fun onCleared() {
         cleared = true
+        viewModelScope.cancel()
         super.onCleared()
         collector.close()
     }

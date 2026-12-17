@@ -38,6 +38,8 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:resizeableActivity="true"
+        android:taskAffinity=""
+        android:usesCleartextTraffic="false"
         android:theme="@style/Theme.Corewatch">
 
         <activity

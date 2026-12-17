@@ -2519,4 +2519,44 @@ class CorewatchDataUnitTest {
         assertEquals("<Hidden SSID>", controlOnly)
         assertTrue(controlHidden)
     }
+
+    @Test
+    fun batteryPowerCalculatorReportsNegativePowerWhenPluggedInAndDischarging() {
+        val pluggedDischarging = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 65,
+            isCharging = false,
+            pluggedType = 1, // BATTERY_PLUGGED_AC
+            rawVoltage = 11_400,
+            rawCurrentNow = -750_000L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 40,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_DISCHARGING,
+        )
+        assertTrue(pluggedDischarging.isPluggedIn)
+        assertFalse(pluggedDischarging.isCharging)
+        assertEquals(-8.6f, pluggedDischarging.watts, 0.1f)
+        assertEquals(-750f, pluggedDischarging.currentMa, 0.5f)
+        assertEquals("-8.6 W", pluggedDischarging.formattedWattsLabel)
+        assertEquals("-750 mA", pluggedDischarging.formattedCurrentMaLabel)
+        assertTrue(pluggedDischarging.statusSummary.startsWith("-8.6 W (Discharging"))
+
+        // Some HALs report unsigned positive current magnitudes even while BATTERY_STATUS_DISCHARGING.
+        val unsignedCurrentDischarging = BatteryPowerCalculator.computeSnapshot(
+            levelPercent = 65,
+            isCharging = false,
+            pluggedType = 2, // BATTERY_PLUGGED_USB
+            rawVoltage = 11_400,
+            rawCurrentNow = 750_000L,
+            rawTemperatureTenthsC = 300,
+            cycleCount = 40,
+            healthCode = 2,
+            isPluggedIn = true,
+            batteryStatus = BatteryPowerCalculator.BATTERY_STATUS_DISCHARGING,
+        )
+        assertEquals(-8.6f, unsignedCurrentDischarging.watts, 0.1f)
+        assertEquals(-750f, unsignedCurrentDischarging.currentMa, 0.5f)
+        assertTrue(unsignedCurrentDischarging.statusSummary.startsWith("-8.6 W (Discharging"))
+    }
 }

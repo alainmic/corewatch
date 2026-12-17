@@ -110,14 +110,15 @@ object BatteryPowerCalculator {
         val isNetNegativeOnExternal = isPausedOnExternalPower && rawCurrentNow < 0L
         val signedWatts = when {
             !currentAvailable || clampedAbsWatts < 0.05f -> 0f
-            isNetNegativeOnExternal -> -((clampedAbsWatts * 10f).roundToInt() / 10f)
+            isNetNegativeOnExternal || batteryStatus == BATTERY_STATUS_DISCHARGING ->
+                -((clampedAbsWatts * 10f).roundToInt() / 10f)
             effectiveCharging || isPluggedIn -> ((clampedAbsWatts * 10f).roundToInt() / 10f)
             else -> -((clampedAbsWatts * 10f).roundToInt() / 10f)
         }
 
         val signedCurrentMa = when {
             !currentAvailable || currentMaMagnitude < 0.5f -> 0f
-            isNetNegativeOnExternal -> -currentMaMagnitude
+            isNetNegativeOnExternal || batteryStatus == BATTERY_STATUS_DISCHARGING -> -currentMaMagnitude
             effectiveCharging || isPluggedIn -> currentMaMagnitude
             else -> -currentMaMagnitude
         }

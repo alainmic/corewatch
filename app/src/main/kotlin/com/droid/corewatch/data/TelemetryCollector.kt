@@ -907,6 +907,9 @@ class TelemetryCollector(
                         output.contains("Permission Denial", ignoreCase = true)
                     ) {
                         thermalDumpDenied = true
+                        synchronized(privilegedCacheLock) {
+                            cachedThermalServiceSensors = emptyList()
+                        }
                     } else {
                         val parsed = SysfsParsers.parseThermalServiceDump(output)
                         if (parsed.isNotEmpty()) {
@@ -951,7 +954,7 @@ class TelemetryCollector(
             (sticky == null && runCatching { bm?.isCharging == true }.getOrDefault(false))
         val voltage = sticky?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 11_800)?.takeIf { it > 0 } ?: 11_800
         val tempTenths = sticky?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-            ?.takeIf { it in -400..1500 && it != 0 } ?: 310
+            ?.takeIf { it in -400..1500 } ?: 310
         val cycles = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             sticky?.getIntExtra(BatteryManager.EXTRA_CYCLE_COUNT, 0)?.coerceAtLeast(0) ?: 0
         } else {
@@ -1131,6 +1134,10 @@ class TelemetryCollector(
                         output.contains("Permission Denial", ignoreCase = true)
                     ) {
                         exitInfoDumpDenied = true
+                        synchronized(privilegedCacheLock) {
+                            cachedExitInfoDumpText = ""
+                            cachedExitInfoDumpValid = false
+                        }
                     } else if (
                         output.contains("ACTIVITY MANAGER PROCESS EXIT INFO", ignoreCase = true) ||
                         output.contains("ApplicationExitInfo #", ignoreCase = true)
@@ -2983,8 +2990,14 @@ class TelemetryCollector(
             lastGpuIdleTimeMs = curIdleMs
         }
 
-        val driver = cachedGpuDrmVersion?.driverName ?: "xe"
-        val desc = cachedGpuDrmVersion?.description ?: "Intel Xe2 Graphics"
+        val (fallbackDriver, fallbackDesc) = when (backend) {
+            GpuSysfsBackend.XE -> "xe" to "Intel Xe2 Graphics"
+            GpuSysfsBackend.I915 -> "i915" to "Intel Integrated Graphics"
+            GpuSysfsBackend.KGSL -> "kgsl" to "Qualcomm Adreno GPU"
+            GpuSysfsBackend.NONE -> "unknown" to "GPU"
+        }
+        val driver = cachedGpuDrmVersion?.driverName ?: fallbackDriver
+        val desc = cachedGpuDrmVersion?.description ?: fallbackDesc
         val parsed = SysfsParsers.parseGpuTelemetry(
             attrs = attrs,
             driverName = driver,
@@ -3266,6 +3279,7 @@ class TelemetryCollector(
                 try {
                     var insidePortManager = false
                     var braceDepth = 0
+                    var usbDumpDenied = false
                     val output = runBoundedCommandLines(
                         command = listOf("/system/bin/dumpsys", "usb"),
                         maxLines = 3_500,
@@ -3273,7 +3287,12 @@ class TelemetryCollector(
                     ) { line, sb ->
                         val trimmed = line.trim()
                         if (!insidePortManager) {
-                            if (trimmed.startsWith("port_manager={")) {
+                            if (line.contains("Permission Denial", ignoreCase = true) ||
+                                line.contains("Can't find service", ignoreCase = true)
+                            ) {
+                                usbDumpDenied = true
+                                false
+                            } else if (trimmed.startsWith("port_manager={")) {
                                 insidePortManager = true
                                 braceDepth = line.count { it == '{' } - line.count { it == '}' }
                                 val hasSpace = appendBoundedLine(sb, line, 131_072)
@@ -3287,7 +3306,14 @@ class TelemetryCollector(
                             hasSpace && braceDepth > 0
                         }
                     }
-                    if (output.isNotBlank()) {
+                    if (usbDumpDenied) {
+                        synchronized(privilegedCacheLock) {
+                            if (cachedUsbDumpsysText.isNotEmpty()) {
+                                cachedUsbDumpsysText = ""
+                                usbTopologyDirty = true
+                            }
+                        }
+                    } else if (output.isNotBlank()) {
                         synchronized(privilegedCacheLock) {
                             if (!closed.get() && hasDumpPermission()) {
                                 if (cachedUsbDumpsysText != output) {

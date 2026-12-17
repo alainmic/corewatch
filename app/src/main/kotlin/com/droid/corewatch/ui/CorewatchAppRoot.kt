@@ -4308,7 +4308,7 @@ private fun DisplayCard(disp: DisplaySpec) {
     }
 }
 
-// ------------------------------------------------------------------------ Tab 6: USB & Peripherals
+// ------------------------------------------------------------------------ Tab 7: USB & Peripherals
 
 private data class VisibleUsbTreeRow(
     val node: UsbTopologyNode,
